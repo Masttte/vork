@@ -96,13 +96,12 @@ fn setup_diagnostics_and_receipt_redact_mirror_credentials() -> anyhow::Result<(
             "VORK_DOWNLOAD_BASE",
             format!("http://mirror-user:mirror-pass@{address}/{PATH_TOKEN}"),
         )
-        .env("VORK_GPU", "invalid-test-selection")
+        // A valid but unavailable adapter lets component setup run before GPU setup fails.
+        .env("VORK_GPU", usize::MAX.to_string())
         .env("VORK_NO_UPDATE_NOTIFIER", "1")
         .env("NO_PROXY", "127.0.0.1")
         .env("no_proxy", "127.0.0.1")
-        .output();
-    server.join().unwrap()?;
-    let output = output?;
+        .output()?;
     let progress = String::from_utf8(output.stdout)?;
     let warning = String::from_utf8(output.stderr)?;
     let receipt = fs::read_to_string(vork_render::vdb_setup_state_path(&binary))?;
@@ -120,12 +119,13 @@ fn setup_diagnostics_and_receipt_redact_mirror_credentials() -> anyhow::Result<(
             "{text}"
         );
     }
+    server.join().unwrap()?;
     Ok(())
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
-fn failed_mirror_switch_blocks_managed_conversion_but_allows_override() -> anyhow::Result<()> {
+fn incomplete_mirror_switch_blocks_managed_conversion_but_allows_override() -> anyhow::Result<()> {
     use std::{fs, path::Path, process::Command};
 
     let work = tempfile::tempdir()?;
@@ -157,6 +157,9 @@ if [ "$1" = --version ]; then
     exit 0
 fi
 printf '%s\n' "$2" > "$VORK_TEST_CONVERTER_SENTINEL"
+if [ -n "$VORK_TEST_GRID" ]; then
+    exec cat "$VORK_TEST_GRID"
+fi
 echo 'sentinel converter invoked' >&2
 exit 1
 "#
@@ -185,10 +188,12 @@ exit 1
         let mut command = Command::new(&binary);
         command
             .current_dir(&root)
-            .env("VORK_GPU", "invalid-test-selection")
+            // Reach converter setup, then stop when the GPU index is unavailable.
+            .env("VORK_GPU", usize::MAX.to_string())
             .env("VORK_NO_UPDATE_NOTIFIER", "1")
             .env("VORK_CACHE_DIR", root.join("cache"))
             .env("VORK_TEST_CONVERTER_SENTINEL", &sentinel)
+            .env_remove("VORK_TEST_GRID")
             .env_remove("VORK_VDB");
         command
     };
@@ -202,8 +207,11 @@ exit 1
             .output()
     };
     let output = setup(&mirror)?;
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("Installed OpenVDB converter"),
+        "{output:?}"
+    );
     let helper = vork_render::vdb_managed_helper(&binary)?.expect("mirror A installed");
-    assert!(String::from_utf8_lossy(&output.stdout).contains("Installed OpenVDB converter"));
 
     fs::write(
         root.join("volume.vdb"),
@@ -231,6 +239,54 @@ exit 1
     };
     assert_invoked(check().output()?)?;
 
+    // Block the checksum read after the worker takes the component lock.
+    let mirror_b = root.join("mirror-b");
+    fs::create_dir(&mirror_b)?;
+    let sums = mirror_b.join("SHA256SUMS");
+    assert!(Command::new("mkfifo").arg(&sums).status()?.success());
+    let mut worker = command()
+        .args(["setup", "--warmup-worker"])
+        .env("VORK_COMPILE_JOURNAL", &root)
+        .env(
+            "VORK_DOWNLOAD_BASE",
+            url::Url::from_directory_path(&mirror_b).unwrap().as_str(),
+        )
+        .spawn()?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let writer = loop {
+        use std::os::unix::fs::OpenOptionsExt;
+        match fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&sums)
+        {
+            Ok(writer) => break writer,
+            Err(error)
+                if error.raw_os_error() == Some(libc::ENXIO)
+                    && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(error) => {
+                let _ = worker.kill();
+                worker.wait()?;
+                return Err(error.into());
+            }
+        }
+    };
+    worker.kill()?;
+    worker.wait()?;
+    drop(writer);
+    let output = check().output()?;
+    let stderr = String::from_utf8(output.stderr)?;
+    assert!(
+        !output.status.success() && stderr.contains("selection incomplete"),
+        "{stderr}"
+    );
+    assert!(!sentinel.exists());
+    assert_invoked(check().env("VORK_VDB", &helper).output()?)?;
+
+    fs::remove_file(&sums)?;
     let output = setup(&root.join("mirror-b"))?;
     assert!(
         String::from_utf8_lossy(&output.stderr).contains("SHA256SUMS"),
@@ -245,6 +301,25 @@ exit 1
         "{stderr}"
     );
     assert!(!sentinel.exists());
-    assert_invoked(check().env("VORK_VDB", helper).output()?)?;
+    assert_invoked(check().env("VORK_VDB", &helper).output()?)?;
+
+    fs::copy(mirror.join("SHA256SUMS"), &sums)?;
+    fs::copy(mirror.join(name), mirror_b.join(name))?;
+    setup(&mirror_b)?;
+    let selected = vork_render::vdb_managed_helper(&binary)?.expect("mirror B installed");
+    assert_ne!(selected, helper);
+    let grid = include_bytes!("../../vork-render/tests/fixtures/grid-density.nvdb");
+    let mut converted = b"VORKVDB1".to_vec();
+    converted.extend(1u32.to_le_bytes());
+    converted.extend((grid.len() as u32).to_le_bytes());
+    for bound in [0.0f32, 0.0, 0.0, 1.0, 1.0, 1.0] {
+        converted.extend(bound.to_le_bytes());
+    }
+    converted.extend(grid);
+    let grid_path = root.join("converted-grid");
+    fs::write(&grid_path, converted)?;
+    let output = check().env("VORK_TEST_GRID", grid_path).output()?;
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(fs::read_to_string(sentinel)?, "density\n");
     Ok(())
 }

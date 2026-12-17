@@ -87,6 +87,22 @@ pub fn check_compute_surface(code: &[u8]) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Candidate decoders derive the object-space ray from the candidate transform.
+/// NVIDIA's 595 compiler segfaults on the object-ray intrinsics in the material
+/// VM camera boundary compute engine (RTX PRO 6000 Blackwell).
+pub fn check_derived_object_rays(code: &[u8]) -> anyhow::Result<()> {
+    for instruction in instructions(code)? {
+        let instruction = instruction?;
+        anyhow::ensure!(
+            instruction.opcode != ::spirv::Op::RayQueryGetIntersectionObjectRayOriginKHR as u32
+                && instruction.opcode != ::spirv::Op::RayQueryGetIntersectionObjectRayDirectionKHR as u32,
+            "module reads a ray query object-ray intrinsic at byte {}",
+            instruction.offset
+        );
+    }
+    Ok(())
+}
+
 fn word(bytes: &[u8]) -> u32 {
     u32::from_le_bytes(bytes.try_into().unwrap())
 }
@@ -210,11 +226,18 @@ fn check_loop_bounds(code: &[u8], scope: LoopScope) -> anyhow::Result<usize> {
 
 /// Validate the final driver input, including modules loaded from cache.
 pub fn check_shader_shape(code: &[u8]) -> anyhow::Result<()> {
-    check_program_shape(code, None)
+    check_program_shape(code, None, RaygenQualification::Required)
+}
+
+/// Portable scene checks can run without the V710 qualification infrastructure.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum RaygenQualification {
+    Required,
+    ReportMissing,
 }
 
 /// Include the preparing program in offline raygen receipt diagnostics.
-pub fn check_program_shape(code: &[u8], program: Option<&str>) -> anyhow::Result<()> {
+pub fn check_program_shape(code: &[u8], program: Option<&str>, qualification: RaygenQualification) -> anyhow::Result<()> {
     use ::spirv::{Op, StorageClass};
     use std::collections::{HashMap, HashSet};
 
@@ -284,7 +307,7 @@ pub fn check_program_shape(code: &[u8], program: Option<&str>) -> anyhow::Result
         if let Some(words) = entry { sizes.insert(operand(1), words); }
     }
     if let Some(error) = oversized { return Err(error.into()); }
-    graph.check(code, program)
+    graph.check(code, program, qualification)
 }
 
 mod callable_loops;
@@ -494,8 +517,17 @@ mod tests {
 
     #[test]
     fn raygen_budget_counts_inlined_sites_in_reachable_blocks() {
+        // Exercise the portable installation without changing the environment of sibling tests.
+        if std::env::var_os("VORK_RADV_RECEIPT_LOOKUP").is_some() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env_remove("VORK_RADV_RECEIPT_LOOKUP")
+                .status().unwrap();
+            assert!(status.success());
+            return;
+        }
         use ::spirv::Op::*;
-        let check = |extra: bool, dynamic_payload_access: bool| {
+        let check = |extra: bool, dynamic_payload_access: bool, qualification| {
             let mut ir: Vec<(::spirv::Op, &[u32])> = vec![(EntryPoint, &[5313, 1, 97])];
             if dynamic_payload_access {
                 ir.extend_from_slice(&[
@@ -515,11 +547,12 @@ mod tests {
                 (ExecuteCallableKHR, &[92, 93]), (ExecuteCallableKHR, &[92, 93]),
                 (Return, &[]), (FunctionEnd, &[]),
             ]);
-            check_shader_shape(&encode(&ir))
+            check_program_shape(&encode(&ir), None, qualification)
         };
-        check(false, false).unwrap();
-        assert!(check(true, false).unwrap_err().to_string().contains("5 sites"));
-        assert!(check(true, true).unwrap_err().to_string().contains("dynamic payload access"));
+        check(false, false, RaygenQualification::Required).unwrap();
+        assert!(check(true, false, RaygenQualification::Required).unwrap_err().to_string().contains("5 sites"));
+        check(true, false, RaygenQualification::ReportMissing).unwrap();
+        assert!(check(true, true, RaygenQualification::ReportMissing).unwrap_err().to_string().contains("dynamic payload access"));
     }
 
     #[test]

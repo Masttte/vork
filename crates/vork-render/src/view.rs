@@ -416,7 +416,7 @@ impl ViewState {
         let frame_materials = shared.materials;
         let software_resources=s.pipelines.software_raster && raster;
         let visibility = (decoupled_enabled || software_resources).then(|| passes::decoupled::Sampling::new(d, [iw, ih], visibility_samples));
-        let fragments = (decoupled_enabled || software_resources).then(|| passes::decoupled::Fragments::new(s, r, [iw, ih], visibility_samples, visibility.as_ref().unwrap(), &deforms)).transpose()?;
+        let fragments = (decoupled_enabled || software_resources).then(|| passes::decoupled::Fragments::new(s, r, [iw, ih], visibility_samples, visibility.as_ref().unwrap(), if decoupled_enabled { &s.opaque_ranks } else { &[] }, &deforms)).transpose()?;
         let fragments_bind = fragments.as_ref().and_then(|f| f.bind.clone());
         let fragments_geometry = fragments.as_ref().and_then(|f| f.geometry.clone());
         let recorder = crate::bundles::Recorder {

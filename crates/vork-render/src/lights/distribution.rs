@@ -332,26 +332,14 @@ mod tests {
         Ok(())
     }
 
-    /// A bright red rectangle followed by a weak coincident blue one: in f32
-    /// the run's inclusive power prefix does not move at the blue lamp, so a
-    /// draw by power alone never reaches it. Lamp-hit replay draws a uniform
-    /// rank instead; the blue channel must converge to the blue lamp alone, both
-    /// for direct hits and for indirect hits under std/path's clamp, which
-    /// clips the red lamp and leaves the weak one whole.
+    /// A weak member can have no representable interval in its run's power
+    /// prefix. Its blue contribution under the path clamp must survive the
+    /// uniform lamp-hit draw just as when both lamps are visited individually.
     #[test]
     #[ignore = "requires a ray-query GPU"]
     fn weak_coincident_lamp_keeps_lamp_hit_support_under_clamping() -> anyhow::Result<()> {
         use serde_json::json;
         let (bright, weak) = (1e10f32, 10f32);
-        let rect = |radiance: [f32; 4]| Light {
-            position: [0., 0., 1.5, 3.], direction: [0., 0., -1., 0.], radiance,
-            emitter_u: [0.5, 0., 0., 0.], emitter_v: [0., 0.5, 0., 0.], ..Light::zeroed()
-        };
-        let mut records = [rect([bright, 0., 0., 0.]), rect([0., 0., weak, 0.])];
-        prepare_score_runs(&mut records);
-        assert_eq!(records[0].params[0], 2., "the two lamps form one run");
-        assert_eq!(records[0].params[2], records[1].params[2], "the weak lamp has no power interval of its own");
-
         let r = crate::test_renderer()?;
         let document = json!({
             "version":2,
@@ -366,32 +354,61 @@ mod tests {
             // A specular receiver: lamp-hit replay is compiled out of wholly diffuse scenes.
             "materials":{"receiver":{"inputs":{"base_color":[0.8,0.8,0.8],"base_metalness":1,"specular_roughness":0.3}}},
             "nodes":[
+                {"type":"light","shape":"environment","energy":0},
                 {"type":"camera","translation":[3,0,2.5],"target":[-1,0,0.5]},
                 {"type":"mesh","geometry":"room","materials":["receiver"]}
             ]
         });
         let lamp = |energy: f32, color: [u8; 3]| json!({"type":"light","shape":"rectangle","size":1,
-            "translation":[0,0,1.5],"target":[0,0,0],"energy":f64::from(energy),"color":color});
-        let blue_mean = |lamps: Vec<serde_json::Value>| -> anyhow::Result<f64> {
+            "translation":[0,0,1.5],"energy":f64::from(energy),"color":color});
+        let blue_mean = |lamps: Vec<serde_json::Value>, seed, grouped: bool| -> anyhow::Result<f64> {
+            let lamp_count = lamps.len();
             let mut source = document.clone();
             source["nodes"].as_array_mut().unwrap().extend(lamps);
             let mut scene = crate::test_scene(source, std::path::Path::new("."))?;
             let settings = vork_scene::Profile::load("std/path")?.resolve(&serde_json::Map::new())?;
             scene.apply_settings(settings)?;
-            scene.render.settings.samples = 256;
+            scene.render.settings.samples = 512;
+            scene.render.settings.seed = seed;
+            scene.render.settings.integrator.path_mut().unwrap().quality.adaptive.enabled = false;
             scene.render.settings.disable_denoiser();
             let mut installed = r.install(scene, std::path::Path::new("."))?;
             let mut slot = installed.create_frame_slot(&r, crate::ReadbackPrecision::Float)?;
             let image = installed.render_frame(&r, &mut slot, 0.)?.linear_rgba.unwrap();
+            let lamps: Vec<_> = slot.evaluated_lights.iter().filter(|l| l.position[3] == 3.).collect();
+            assert_eq!(lamps.len(), lamp_count);
+            if let [first, second] = lamps.as_slice() {
+                assert_eq!(same_score_geometry(first, second), grouped);
+                if grouped && first.radiance[0] > 0. {
+                    let mut records = [**first, **second];
+                    prepare_score_runs(&mut records);
+                    assert_eq!(records[0].params[2], records[1].params[2], "weak member has no power interval");
+                }
+            }
             anyhow::ensure!(image.iter().flatten().all(|x| x.is_finite()));
             Ok(image.iter().map(|p| f64::from(p[2])).sum::<f64>() / image.len() as f64)
         };
-        let reference = blue_mean(vec![lamp(weak, [0, 0, 1])])?;
-        assert!(reference > 1e-3, "positive control must be lit: {reference}");
-        for lamps in [vec![lamp(bright, [1, 0, 0]), lamp(weak, [0, 0, 1])],
-                      vec![lamp(weak, [0, 0, 1]), lamp(bright, [1, 0, 0])]] {
-            let blue = blue_mean(lamps)?;
-            assert!((blue / reference - 1.).abs() < 0.03, "weak lamp's blue {blue} vs alone {reference}");
+        let red = lamp(bright, [1, 0, 0]);
+        let blue = lamp(weak, [0, 0, 1]);
+        assert_eq!(blue_mean(vec![red.clone()], 0, false)?, 0., "red-only control");
+        assert!(blue_mean(vec![blue.clone()], 0, false)? > 1e-3, "blue-only control");
+
+        // A half-turn about the emitter normal preserves the square and its
+        // power but splits the score run. Both tests then have the same light
+        // selection probabilities, including their effect on the clamp.
+        let mut separate = red.clone();
+        separate["rotation"] = json!([0, 0, 1, 0]);
+        for red_first in [true, false] {
+            let pair = |red| if red_first { vec![red, blue.clone()] } else { vec![blue.clone(), red] };
+            let mut grouped = 0.;
+            let mut exhaustive = 0.;
+            for seed in [13, 97] {
+                grouped += blue_mean(pair(red.clone()), seed, true)?;
+                exhaustive += blue_mean(pair(separate.clone()), seed, false)?;
+            }
+            assert!(exhaustive > 1e-3);
+            assert!((grouped / exhaustive - 1.).abs() < 0.03,
+                "red first {red_first}: grouped blue {grouped} vs exhaustive {exhaustive}");
         }
         Ok(())
     }

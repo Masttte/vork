@@ -382,7 +382,7 @@ fn pipeline_with_table(
             let _ = std::io::Write::write_fmt(&mut std::io::stderr(),
                 format_args!("Metal stage {mode} pipeline and materials {:.3}s\n", start.elapsed().as_secs_f64()));
         }
-        if specialize && super::specializes_stage(mode, code.len().saturating_sub(1), 64) && code[0].callable_table {
+        if specialize && super::specializes_stage(mode, code[1..].iter().filter(|unit| !unit.is_unused()).count(), 64) && code[0].callable_table {
             let code = code.to_vec();
             let layout = layout.clone();
             return Ok(crate::pipelines::Drawn::after_first_submit(pipeline, compiler, mode, vork_limits::compiler::PATH_DRIVER_WORKING_SET, move |worker, mut permit, cancel| {

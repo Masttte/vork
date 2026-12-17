@@ -883,12 +883,16 @@ pub(super) fn coefficient_bound(module:&naga::Module,entry:&str,words:&[Option<u
     Ok(coefficient_range(module,entry,words,ranges,position,world,times,coefficient)?.0)
 }
 
+mod partition;
+pub(in crate::effects) use partition::Partition;
+
 // A carrier-wide certificate can lose the dependence between absorption and
 // scattering even when each coefficient has a tight interval. Search for a
 // domain axis whose two half-boxes actually reduce that sum, then refine the
 // worst remaining slab. Every accepted bound covers the complete carrier.
 pub(crate) fn carrier_majorant(module:&naga::Module,entry:&str,words:&[Option<u32>],ranges:&BTreeMap<usize, MediumInputRange>,position:[[f32;2];3],world:Option<[[f32;2];3]>,times:[f32;2])->Result<f32> {
-    let (whole, varying_pair) = coefficient_range(module,entry,words,ranges,position,world,times,MediumBound::Extinction)?;
+    let search = Partition::default();
+    let (whole, varying_pair) = partition_range(module,entry,words,ranges,position,world,times,MediumBound::Extinction,Some(&search),None)?;
     if !varying_pair { return Ok(whole); }
     let mut axes = [[0.; 2]; 7];
     axes[..3].copy_from_slice(&position);
@@ -915,7 +919,9 @@ pub(crate) fn carrier_majorant(module:&naga::Module,entry:&str,words:&[Option<u3
         let upper = halves[0].1.max(halves[1].1);
         (upper < whole).then_some((axis, halves, upper))
     }).min_by(|a, b| a.2.total_cmp(&b.2));
-    let Some((axis, halves, _)) = best else { return Ok(whole); };
+    let Some((axis, halves, _)) = best else {
+        return Ok(search.refine(whole, |split, lane| partition_range(module,entry,words,ranges,position,world,times,MediumBound::Extinction,Some(split),lane)));
+    };
     let mut slabs = halves.to_vec();
     // Limit proof work at scene preparation independently of shader behavior.
     while slabs.len() < vork_limits::shader_proof::MAX_CARRIER_SLABS {
@@ -932,6 +938,10 @@ pub(crate) fn carrier_majorant(module:&naga::Module,entry:&str,words:&[Option<u3
 }
 
 fn coefficient_range(module:&naga::Module,entry:&str,words:&[Option<u32>],ranges:&BTreeMap<usize, MediumInputRange>,position:[[f32;2];3],world:Option<[[f32;2];3]>,times:[f32;2],coefficient:MediumBound)->Result<(f32, bool)> {
+    partition_range(module,entry,words,ranges,position,world,times,coefficient,None,None)
+}
+
+fn partition_range(module:&naga::Module,entry:&str,words:&[Option<u32>],ranges:&BTreeMap<usize, MediumInputRange>,position:[[f32;2];3],world:Option<[[f32;2];3]>,times:[f32;2],coefficient:MediumBound,partition:Option<&Partition>,only_lane:Option<usize>)->Result<(f32, bool)> {
     let (_,function)=module.functions.iter().find(|(_,f)|f.name.as_deref()==Some(entry)).context("medium coefficient bridge missing")?;
     ensure!(position.iter().chain(world.iter().flatten()).chain(std::iter::once(&times)).all(|[a,b]|a.is_finite() && b.is_finite() && a<=b),"invalid certification domain");
     let coordinates=|position:[[f32;2];3]| Value::parts(position.map(|[a,b]|Value::NumberRange(f64::from(a),f64::from(b))).to_vec());
@@ -948,10 +958,12 @@ fn coefficient_range(module:&naga::Module,entry:&str,words:&[Option<u32>],ranges
     let guide = matches!(coefficient, MediumBound::EmissionGuide).then_some(Live {
         volume_guide:true, emission_guide:false, unit_alpha_words:None, texels:false, wavelength:true, query_bounds:true,
     });
-    let (value,state)=evaluate_mode(module,function,&[local,time,Value::Integer(0),world.map_or(Value::Position,coordinates)],0,false,Some(words),guide,true,false,None,None,None,false,ranges);
+    let evaluation = Evaluation { module, types: RefCell::default(), places: RefCell::default(), front_facing: None, partition };
+    let (value,state)=evaluate_function(&evaluation,function,&[local,time,Value::Integer(0),world.map_or(Value::Position,coordinates)],0,false,Some(words),guide,true,false,None,None,None,false,ranges);
     let mut maximum=0f32;
     let mut varying_pair=false;
     for channel in 0..3 {
+        if only_lane.is_some_and(|lane| lane != channel) { continue; }
         let (sigma,name)=match coefficient {
             MediumBound::Extinction | MediumBound::ShellExtinction(_) => (binary(naga::BinaryOperator::Add,value.part(0).part(channel),value.part(1).part(channel)), "extinction"),
             MediumBound::Emission | MediumBound::EmissionGuide => (value.part(2).part(channel), "emission"),
@@ -1032,6 +1044,28 @@ mod tests {
         let source=format!("{declarations}\nstruct Coefficients {{absorption:vec3<f32>,scattering:vec3<f32>,emission:vec3<f32>,phase:f32}}\nfn point(p:vec3<f32>,time:f32,base:u32,world:vec3<f32>)->Coefficients {{var m:Coefficients;{body} return m;}}");
         let module=naga::front::wgsl::parse_str(&source)?;
         coefficient_bound(&module,"point",&[],&BTreeMap::new(),[[-1.,1.];3],world,[0.,2.],coefficient)
+    }
+    #[test]
+    fn carrier_partitions_shared_values_without_correlating_distinct_lanes_or_calls() -> Result<()> {
+        let bound = |declarations: &str, body: &str| {
+            let source = format!("struct Coefficients {{ absorption:vec3<f32>, scattering:vec3<f32> }}
+                {declarations}
+                fn point(p:vec3<f32>, t:f32, base:u32, world:vec3<f32>) -> Coefficients {{ {body} }}");
+            let module = naga::front::wgsl::parse_str(&source)?;
+            carrier_majorant(&module, "point", &[], &BTreeMap::new(), [[-1.,1.];3], None, [0.,1.])
+        };
+        let shared = bound("", "let a=fract(p*100.); return Coefficients(vec3(1.)-a,a);")?;
+        let scalar = bound("", "let a=fract(p.x*100.); return Coefficients(vec3(1.-a),vec3(a));")?;
+        for upper in [shared, scalar] { assert!((1.0..1.07).contains(&upper), "{upper}"); }
+        // The helper's pointer write precedes the split and must reach every slab.
+        let gain = bound("fn setup(gain:ptr<function,f32>) { *gain = 4.; }",
+            "var g=1.; setup(&g); let a=fract(p.x*100.); return Coefficients(vec3(1.-a),vec3(a*g));")?;
+        assert!((4.0..4.07).contains(&gain), "{gain}");
+        let crossed = bound("", "let a=fract(p*100.); return Coefficients(vec3(1.)-a,a.yzx);")?;
+        let independent = bound("fn pair(v:f32)->Coefficients { let a=fract(v*100.); return Coefficients(vec3(1.-a),vec3(a)); }",
+            "return Coefficients(pair(p.x).absorption,pair(p.y).scattering);")?;
+        for upper in [crossed, independent] { assert!(upper >= 1.999, "{upper}"); }
+        Ok(())
     }
     fn prove_world(body:&str, world:[[f32;2];3])->Result<f32> {
         prove_in(body, Some(world), MediumBound::Extinction)

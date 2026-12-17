@@ -83,9 +83,9 @@ def extract_exr_rgba(channels, *, prefixes=BEAUTY_PREFIXES, dtype=None, path=Non
             rgb = rgb.astype(np.float32)
         return np.concatenate([rgb, np.full_like(rgb[..., :1], np.nan)], axis=-1), False
 
-    if 'RGBA' in channels:
+    if '' in prefixes and 'RGBA' in channels:
         return cast(channels['RGBA'][..., :4]), True
-    if 'RGB' in channels:
+    if '' in prefixes and 'RGB' in channels:
         return pack_rgb_no_alpha(cast(channels['RGB'][..., :3]))
     for prefix in prefixes:
         group = prefix.rstrip('.')
@@ -112,9 +112,9 @@ def extract_exr_rgb(channels, *, prefixes=BEAUTY_PREFIXES, dtype=None, finite=Fa
 
     cast = (lambda arr: np.asarray(arr, dtype=dtype)) if dtype is not None else np.asarray
     rgb = None
-    if 'RGBA' in channels:
+    if '' in prefixes and 'RGBA' in channels:
         rgb = cast(channels['RGBA'][..., :3])
-    elif 'RGB' in channels:
+    elif '' in prefixes and 'RGB' in channels:
         rgb = cast(channels['RGB'][..., :3])
     else:
         for prefix in prefixes:

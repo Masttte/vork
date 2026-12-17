@@ -852,19 +852,19 @@ fn fog_work_ceiling_follows_the_queued_transport() -> Result<()> {
 }
 
 fn fog_admission_segment_witness(r:&Renderer)->Result<()> {
-    let segments=r.test_gpu_segment_times.as_ref().context("missing GPU witnesses")?.lock().unwrap();
-    ensure!(!segments.is_empty(),"no measured GPU segments");
+    let segments=r.test_gpu_segment_times.as_ref().context("missing submission probe")?.read(r)?;
+    ensure!(!segments.is_empty(),"no measured submissions");
     println!("FOG_ADMISSION_SEGMENTS {}",serde_json::to_string(&*segments)?);
     // A numeric qualification limit belongs to the measured device/driver packet,
     // not to image correctness. Without one this test collects timing evidence.
     let budget=std::env::var("VORK_FOG_SEGMENT_BUDGET_MS").ok()
         .map(|value|value.parse::<f64>()).transpose()?;
-    if let Some(limit)=budget {ensure!(limit.is_finite() && limit>0.,"invalid measured GPU segment budget");}
+    if let Some(limit)=budget {ensure!(limit.is_finite() && limit>0.,"invalid submission budget");}
     println!("FOG_SEGMENT_QUALIFICATION {}",serde_json::json!({
         "adapter":r.adapter_info.name,"budget_ms":budget,"measurement_only":budget.is_none()}));
     for (_,_,ms,source) in segments.iter() {
-        ensure!(*source=="gpu_timestamp" && ms.is_finite() && *ms>0.,"invalid GPU segment {ms} ms ({source})");
-        if let Some(limit)=budget {ensure!(*ms<=limit,"GPU segment {ms} ms exceeds measured device budget {limit} ms");}
+        ensure!(*source=="host_completion_upper_bound" && ms.is_finite() && *ms>0.,"invalid submission bound {ms} ms ({source})");
+        if let Some(limit)=budget {ensure!(*ms<=limit,"submission upper bound {ms} ms cannot certify budget {limit} ms");}
     }
     Ok(())
 }
@@ -1219,6 +1219,77 @@ fn fog_containing_glass_and_liquid_preserve_light() -> Result<()> {
             assert_eq!(output.timing.discarded_medium_radiance,0.);
             for pixel in output.linear_rgba.context("missing linear output")? {
                 for channel in &pixel[..3] {assert!((*channel-1.).abs()<1e-6,"lost emitter: {count} solids, {profile}, {pixel:?}");}
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires real GPU and pinned Slang"]
+fn overlapping_homogeneous_emission_matches_integral_with_and_without_groups() -> Result<()> {
+    use serde_json::json;
+    let renderer = crate::test_renderer()?;
+    // Orthographic rays cross one unit of each box. The first bounded
+    // component fits the local cache. The remaining eight are streamed.
+    let fixture: serde_json::Value = serde_json::from_str(include_str!("../tests/fixtures/analytic.json"))?;
+    let positions = &fixture["buffers"]["shape_box_position"]["data"];
+    let indices: Vec<_> = (0..positions.as_array().unwrap().len() as u32).collect();
+    let mut nodes = vec![
+        json!({"type":"camera","translation":[0,0,2],"material":{"program":"std/camera",
+            "inputs":{"projection":"ortho","ortho_scale":0.5}}}),
+        json!({"type":"light","shape":"environment","energy":0}),
+    ];
+    for i in 0..9 {
+        let material = if i == 0 { "red" } else { "green" };
+        nodes.push(json!({"type":"mesh","name":format!("box{i}"),
+            "geometry":"carrier","materials":[material]}));
+    }
+    let fog = |group: &str, emission: [f32; 3]| json!({
+        "program":"fog","lightgroup":group,
+        "inputs":{"absorption":[0.125,0.125,0.125],"scattering":[0,0,0],"emission":emission}
+    });
+    let scene: vork_scene::v2::Scene = vork_scene::v2::from_test_value(json!({
+        "version":2,"nodes":nodes,
+        "buffers":{"p":{"type":"vec3","data":positions},"i":{"type":"u32","data":indices}},
+        "geometry":{"carrier":{"attributes":{"POSITION":"p"},"indices":"i"}},
+        "render":{"resolution":[32,32],"settings":{"integrator":"path","samples":4,"denoiser":null}},
+        "programs":{"fog":{"source":include_str!("../tests/fixtures/fog-constant.slang")}},
+        "materials":{"red":fog("cached",[1.,0.,0.]),"green":fog("streamed",[0.,0.25,0.])}
+    }))?;
+    let integral = -(-1.125_f32).exp_m1() / 1.125;
+    for grouped in [false, true] {
+        let outputs = ReadbackOutputs {
+            light_groups: grouped,
+            float: FloatOutputs { noisy_image: true, ..Default::default() },
+            ..Default::default()
+        };
+        let options = InstallOptions {
+            readback: outputs,
+            light_groups: if grouped { vec!["cached".into(),"streamed".into()] } else { vec![] },
+            ..Default::default()
+        };
+        let start = std::time::Instant::now();
+        let mut installed = renderer.install_with_options(scene.clone(), Path::new("."), options)?;
+        let mut slot = installed.create_frame_slot(&renderer, ReadbackPrecision::Float)?;
+        for frame in 0..4 {
+            let begin = if frame == 0 { start } else { std::time::Instant::now() };
+            let out = installed.render_frame_readback(&renderer, &mut slot, 0., outputs)?.unpack()?;
+            eprintln!("overlap grouped={grouped} frame={frame} elapsed={:?}", begin.elapsed());
+            fn check<const N: usize>(image: &[[f32; N]], expected: [f32; 3], grouped: bool) -> Result<()> {
+                ensure!(image.len() == 32 * 32);
+                for pixel in image {
+                    for c in 0..3 {
+                        ensure!((pixel[c] - expected[c]).abs() < 1e-4,
+                            "grouped={grouped} pixel {pixel:?} expected {expected:?}");
+                    }
+                }
+                Ok(())
+            }
+            check(out.noisy_rgba.as_ref().context("missing noisy image")?, [integral,2.*integral,0.], grouped)?;
+            if grouped {
+                check(&out.light_groups["cached"], [integral,0.,0.], grouped)?;
+                check(&out.light_groups["streamed"], [0.,2.*integral,0.], grouped)?;
             }
         }
     }

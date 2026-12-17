@@ -114556,8 +114556,8 @@ the GLB root transforms, before scene scaling or animation. Y is up.
 | CesiumMan.glb | 1.138 × 1.507 × 0.312 m | +Z | 0 unnamed walk | CC-BY-4.0, Cesium legal-mark notice |
 | studio_small_09_1k.hdr | 1024 × 512 pixels, equirectangular | environment longitude; rotate about Y to place highlights | none | CC0, Sergej Majboroda / Poly Haven |
 | brick.png | 64 × 64 pixels | UV image | none | CC0 |
-| medium-spots.gltf | punctual spot light; no mesh extent | local −Z | none | LicenseRef-vork-Preview (vork; see root LICENSE) |
-| starter-geometry.bin, geometry.bin | scene-defined geometry buffers; dimensions set by each scene | scene axes | none | LicenseRef-vork-Preview (vork; see root LICENSE) |
+| medium-spots.gltf | punctual spot light; no mesh extent | local −Z | none | MIT OR Apache-2.0 (vork; see root LICENSE) |
+| starter-geometry.bin, geometry.bin | scene-defined geometry buffers; dimensions set by each scene | scene axes | none | MIT OR Apache-2.0 (vork; see root LICENSE) |
 
 Retain the licence files in this directory when copying assets.
 

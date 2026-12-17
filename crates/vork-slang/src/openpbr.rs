@@ -600,7 +600,7 @@ mod replay_tests {
 
     #[test]
     fn native_blends_have_no_lobe_sized_storage() {
-        let abi=Abi {aov_count:0,context:Abi::spec_context(),closure:openpbr_fields()};
+        let abi=Abi::openpbr(0);
         let module=abi.native_module();
         let fields=module.split("public struct Blend {").nth(1).unwrap().split("};").next().unwrap();
         assert!(!fields.contains('['));
@@ -610,7 +610,7 @@ mod replay_tests {
 
     #[test]
     fn native_replay_has_no_effect_accumulators_or_closure_adapters() {
-        let abi = Abi { aov_count: 0, context: Abi::spec_context(), closure: openpbr_fields() };
+        let abi = Abi::openpbr(0);
         {
             let module = abi.native_module();
             assert!(module.contains("static Closure vork_selected_closure;"));
@@ -657,7 +657,7 @@ mod replay_tests {
     #[test]
     #[ignore = "requires pinned Slang toolchain"]
     fn native_blend_selection_and_replay_share_one_outlined_wrapper() -> Result<()> {
-        let abi = Abi { aov_count: 0, context: Abi::spec_context(), closure: openpbr_fields() };
+        let abi = Abi::openpbr(0);
         let program = Compiler::discover().compile_surface(&abi,
             "struct Inputs {}; Blend surface(ShadingContext ctx, Inputs inputs) { return add(unlit(float3(.2)), unlit(float3(.4))); }",
             Path::new("outlined-blend.slang"), "outlinedblend")?;
@@ -713,7 +713,7 @@ mod replay_tests {
 
     #[test]
     fn emission_native_module_replaces_blend_template() {
-        let abi = Abi { aov_count: 0, context: Abi::spec_context(), closure: openpbr_fields() };
+        let abi = Abi::openpbr(0);
         let module = abi.emission_native_module();
         assert!(module.contains("static float3 vork_emitted_sum;"));
         assert!(module.contains("public bool vork_blend_done() {return true;}"));
@@ -731,7 +731,7 @@ mod replay_tests {
     #[test]
     #[ignore = "requires pinned Slang toolchain"]
     fn emission_native_module_eliminates_blend_replay_loop() -> Result<()> {
-        let abi = Abi { aov_count: 0, context: Abi::spec_context(), closure: openpbr_fields() };
+        let abi = Abi::openpbr(0);
         let compiler = Compiler::discover();
         let vork = abi.emission_native_module();
         assert!(vork.contains("static float3 vork_emitted_sum;"));
@@ -779,6 +779,7 @@ public ConstantBuffer<FrameUniforms> frame;
              }}\n"
         );
         let modules = [
+            ("vork_coordinates", include_str!("vork_coordinates.slang")),
             ("program_trace", include_str!("trace_types.slang")),
             ("material", material),
             ("frame", frame),

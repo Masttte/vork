@@ -1,4 +1,4 @@
-//! In-process per-thread libslang session pool for checked material compilation,
+//! In-process thread-local libslang sessions for checked material compilation,
 //! token preprocessing (-E), and stdlib .slang-module precompilation.
 use super::filesystem::{self, CheckedImport, Observations, VirtualFiles};
 use super::*;
@@ -61,10 +61,6 @@ unsafe extern "C" {
 }
 
 struct InprocWorker(*mut VorkInprocWorker);
-// Each VorkInprocWorker owns a private IGlobalSession and CheckedSlots and is
-// never accessed concurrently; moving it between threads via the idle pool is safe.
-unsafe impl Send for InprocWorker {}
-
 impl Drop for InprocWorker {
     fn drop(&mut self) {
         if !self.0.is_null() {
@@ -94,66 +90,64 @@ impl InprocWorker {
     }
 }
 
-struct ThreadInproc(Option<(blake3::Hash, InprocWorker)>);
+// Slang 2026.21 installs the global session's root AST builder in TLS.
+// Session destruction clears only the calling thread's pointer. Moving even
+// an idle worker can leave its creator reflecting through a freed builder.
+// Keep the worker in its thread's scope and share only retirement accounting.
+#[derive(Default)]
+struct Batch {
+    used: std::sync::atomic::AtomicBool,
+}
 
-impl Drop for ThreadInproc {
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+impl Drop for Batch {
     fn drop(&mut self) {
-        if let Some((key, worker)) = self.0.take() {
-            return_pooled(key, worker);
+        if *self.used.get_mut() {
+            crate::compile_memory::trim_after_sessions();
         }
     }
 }
 
+#[derive(Clone, Default)]
+pub struct CompilerBatch(std::sync::Arc<Batch>);
+
+#[derive(Default)]
+struct Local {
+    // Drop the session before the last batch handle trims freed pages.
+    worker: Option<(blake3::Hash, InprocWorker)>,
+    batch: CompilerBatch,
+}
+
 thread_local! {
-    static WORKER: std::cell::RefCell<ThreadInproc> = const { std::cell::RefCell::new(ThreadInproc(None)) };
-    #[cfg(test)]
-    static SKIP_POOL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static CURRENT: std::cell::RefCell<Local> = std::cell::RefCell::new(Local::default());
 }
 
-static POOL: std::sync::OnceLock<Mutex<Vec<(blake3::Hash, InprocWorker)>>> =
-    std::sync::OnceLock::new();
-
-fn pool() -> &'static Mutex<Vec<(blake3::Hash, InprocWorker)>> {
-    POOL.get_or_init(|| Mutex::new(Vec::new()))
+#[must_use]
+pub struct CompilerScope {
+    previous: Option<Local>,
 }
 
-fn take_pooled(key: blake3::Hash) -> Option<InprocWorker> {
-    #[cfg(test)]
-    if SKIP_POOL.get() {
-        return None;
+impl Drop for CompilerScope {
+    fn drop(&mut self) {
+        CURRENT.replace(self.previous.take().unwrap());
     }
-    let mut guard = pool().lock().unwrap_or_else(|e| e.into_inner());
-    let idx = guard.iter().rposition(|(k, _)| *k == key)?;
-    Some(guard.remove(idx).1)
 }
 
-fn return_pooled(key: blake3::Hash, worker: InprocWorker) {
-    #[cfg(test)]
-    if SKIP_POOL.get() {
-        return;
+impl CompilerBatch {
+    pub fn current() -> Self {
+        CURRENT.with_borrow(|local| local.batch.clone())
     }
-    let limit = std::thread::available_parallelism()
-        .map_or(4, usize::from)
-        .min(16);
-    let mut guard = pool().lock().unwrap_or_else(|e| e.into_inner());
-    guard.retain(|(k, _)| *k == key);
-    if guard.len() < limit {
-        guard.push((key, worker));
+
+    pub fn enter(self) -> CompilerScope {
+        CompilerScope {
+            previous: Some(CURRENT.replace(Local { worker: None, batch: self })),
+        }
     }
 }
 
 #[cfg(test)]
-pub(super) fn isolate_guard() -> impl Drop {
-    let prev_skip = SKIP_POOL.replace(true);
-    let prev_worker = WORKER.with(|slot| slot.borrow_mut().0.take());
-    struct Guard(bool, Option<(blake3::Hash, InprocWorker)>);
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            WORKER.with(|slot| slot.borrow_mut().0 = self.1.take());
-            SKIP_POOL.set(self.0);
-        }
-    }
-    Guard(prev_skip, prev_worker)
+pub(super) fn isolate_guard() -> CompilerScope {
+    CompilerBatch::default().enter()
 }
 
 fn with_worker<T>(
@@ -167,22 +161,13 @@ fn with_worker<T>(
         .context("Slang compiler directory")?
         .to_path_buf();
     let key = blake3::hash(lib.as_os_str().as_encoded_bytes());
-    let retained = WORKER.with(|slot| slot.borrow_mut().0.take());
-    let mut worker = match retained {
-        Some((prev, w)) if prev == key => w,
-        other => {
-            if let Some((prev, w)) = other {
-                return_pooled(prev, w);
-            }
-            match take_pooled(key) {
-                Some(w) => w,
-                None => InprocWorker::create(&lib)?,
-            }
+    CURRENT.with_borrow_mut(|local| {
+        if local.worker.as_ref().is_none_or(|(k, _)| *k != key) {
+            local.worker = Some((key, InprocWorker::create(&lib)?));
+            local.batch.0.used.store(true, std::sync::atomic::Ordering::Relaxed);
         }
-    };
-    let result = run(&mut worker, &compiler_dir);
-    WORKER.with(|slot| slot.borrow_mut().0 = Some((key, worker)));
-    result
+        run(&mut local.worker.as_mut().unwrap().1, &compiler_dir)
+    })
 }
 
 pub(super) struct InMemoryResult {
@@ -456,5 +441,57 @@ pub(super) fn precompile_modules(
             String::from_utf8_lossy(&state.stderr)
         );
         Ok(ctx.precompiled)
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn preparation_error_drops_idle_workers() {
+    let batch = CompilerBatch::default();
+    let weak = std::sync::Arc::downgrade(&batch.0);
+    let failed = (|| -> Result<()> {
+        let _scope = batch.enter();
+        with_worker(&Compiler::discover().executable, |_, _| Ok(())).unwrap();
+        assert!(CURRENT.with_borrow(|local| local.worker.is_some()));
+        bail!("stop preparation")
+    })();
+    assert!(failed.is_err());
+    assert!(weak.upgrade().is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn late_return_retires_only_its_batch() -> Result<()> {
+    let compiler = Compiler::discover();
+    let other = CompilerBatch::default();
+    let _other = other.clone().enter();
+    let warm = with_worker(&compiler.executable, |worker, _| Ok(worker.0))?;
+    let scope = CompilerBatch::default().enter();
+    let owner = with_worker(&compiler.executable, |worker, _| Ok(worker.0 as usize))?;
+    let task = CompilerBatch::current();
+    let weak = std::sync::Arc::downgrade(&task.0);
+    std::thread::scope(|threads| -> Result<()> {
+        let (started, active) = std::sync::mpsc::channel();
+        let (done, wait) = std::sync::mpsc::channel();
+        let executable = &compiler.executable;
+        let late = threads.spawn(move || {
+            let _scope = task.enter();
+            with_worker(executable, |worker, _| {
+                assert_ne!(worker.0 as usize, owner);
+                started.send(())?;
+                wait.recv()?;
+                Ok(())
+            })
+        });
+        active.recv()?;
+        drop(scope);
+        assert!(weak.upgrade().is_some());
+        done.send(())?;
+        late.join().unwrap()
+    })?;
+    assert!(weak.upgrade().is_none());
+    with_worker(&compiler.executable, |worker, _| {
+        assert_eq!(worker.0, warm);
+        Ok(())
     })
 }

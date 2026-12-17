@@ -42,12 +42,14 @@ pub struct Store {
     // device and driver that computed it.
     // None where no driver build is known: such a store keeps no checkpoints.
     simulation: Option<blake3::Hash>,
+    #[cfg(test)]
+    local_only: bool,
     native: Option<std::sync::Arc<pipeline_seed::NativeWriter>>,
 }
 impl Store {
     #[cfg(test)]
     pub(crate) fn for_test(root: PathBuf) -> Self {
-        Self { native: None, root, identity: blake3::hash(b"isolated-test-store"), simulation: Some(simulation_identity(blake3::hash(b"isolated-test-store"), b"test driver")) }
+        Self { local_only: true, native: None, root, identity: blake3::hash(b"isolated-test-store"), simulation: Some(simulation_identity(blake3::hash(b"isolated-test-store"), b"test driver")) }
     }
     #[cfg(test)]
     pub(crate) fn without_simulation_identity(mut self) -> Self {
@@ -75,7 +77,7 @@ impl Store {
     pub(crate) fn host_paths() -> Self {
         let root = cache_root();
         configure_slang_stdlib_cache(&root);
-        Self { native: None, root, identity: blake3::hash(b"host-preprocessing"), simulation: None }
+        Self { #[cfg(test)] local_only: false, native: None, root, identity: blake3::hash(b"host-preprocessing"), simulation: None }
     }
     pub fn new(adapter: &wgpu::AdapterInfo, device: &wgpu::Device) -> Self {
         let device_identity = device_identity(adapter);
@@ -85,6 +87,8 @@ impl Store {
         let root = cache_root();
         configure_slang_stdlib_cache(&root);
         let store = Self {
+            #[cfg(test)]
+            local_only: false,
             native: None,
             identity: identity.finalize(),
             simulation: pipeline_seed::backend_key(device).map(|driver| simulation_identity(device_identity, &driver)),
@@ -1353,6 +1357,7 @@ mod tests {
         };
         // The same construction as `Store::new`, with the backend's driver key given.
         let store = |identity: &[u8], adapter: &wgpu::AdapterInfo, driver: Option<&[u8]>| Store {
+            local_only: true,
             native: None,
             root: PathBuf::from("cache"),
             identity: blake3::hash(identity),
@@ -1417,12 +1422,14 @@ mod tests {
     #[test]
     fn portable_artifacts_share_content_across_builds_and_devices() {
         let a = Store {
+            local_only: true,
             native: None,
             root: PathBuf::from("cache"),
             identity: blake3::hash(b"build A device A"),
             simulation: None,
         };
         let b = Store {
+            local_only: true,
             native: None,
             root: a.root.clone(),
             identity: blake3::hash(b"build B device B"),
@@ -1797,6 +1804,7 @@ mod tests {
     fn opened_reader_survives_eviction_and_hits_refresh_lru() {
         let root = std::env::temp_dir().join(format!("vork-reader-test-{}", std::process::id()));
         let store = Store {
+            local_only: true,
             native: None,
             root: root.clone(),
             identity: blake3::hash(b"test"),
@@ -1878,6 +1886,7 @@ mod tests {
     fn atomic_writers_and_corrupt_entry_recovery() {
         let root = std::env::temp_dir().join(format!("vork-store-test-{}", std::process::id()));
         let store = Store {
+            local_only: true,
             native: None,
             root: root.clone(),
             identity: blake3::hash(b"build + adapter"),
@@ -1942,6 +1951,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("vork-trim-test-{}", std::process::id()));
         fs::create_dir_all(&root).unwrap();
         let store = Store {
+            local_only: true,
             native: None,
             root: root.clone(),
             identity: blake3::hash(b"build + adapter"),

@@ -224,7 +224,7 @@ impl crate::InstalledScene {
             return;
         }
         let Ok(view) = crate::values::node_view(camera, &nodes, &worlds) else { return };
-        let [width, height] = self.render.resolution;
+        let [width, height] = self.render.camera_film();
         let Ok(Some(projection)) = crate::values::try_camera_projection(&nodes[camera], width as f32 / height as f32)
         else { return };
         let clip_from_world = projection * view;

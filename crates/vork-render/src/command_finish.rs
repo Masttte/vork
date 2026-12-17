@@ -32,6 +32,8 @@ pub(crate) struct Segments {
 
 #[derive(Clone)]
 struct StreamContext {
+    #[cfg(test)]
+    probe: Option<Arc<SubmissionProbe>>,
     device: wgpu::Device,
     queue: wgpu::Queue,
     errors: crate::gpu_memory::Errors,
@@ -41,6 +43,8 @@ struct StreamContext {
 impl StreamContext {
     fn from_renderer(r: &crate::Renderer) -> Self {
         Self {
+            #[cfg(test)]
+            probe: r.test_gpu_segment_times.clone(),
             device: r.device.clone(),
             queue: r.queue.clone(),
             errors: r.errors.clone(),
@@ -272,7 +276,7 @@ impl StreamingOwner {
             if state.stop_aborted || ctx.errors.health().session.is_lost() {
                 return None;
             }
-            let (submission, finish_ms) = Segments::finish_encoder(&ctx.queue, encoder);
+            let (submission, finish_ms) = Segments::finish_encoder(&ctx.queue, encoder, #[cfg(test)] ctx.probe.as_deref());
             state.finish_ms += finish_ms;
             state.last_submission = Some(submission.clone());
             if state.stop.is_some() {
@@ -445,7 +449,7 @@ impl Segments {
     }
     /// Keep a measured work budget at an actual queue-submit boundary, even
     /// when the packed frame upload defers and batches command validation.
-    fn work_boundary_labeled(&mut self, r: &crate::Renderer, encoder: &mut wgpu::CommandEncoder, label: Option<&str>, next_est_ms: f64) -> Option<wgpu::SubmissionIndex> {
+    pub(crate) fn work_boundary_labeled(&mut self, r: &crate::Renderer, encoder: &mut wgpu::CommandEncoder, label: Option<&str>, next_est_ms: f64) -> Option<wgpu::SubmissionIndex> {
         let submitted_ms = self.estimated_ms;
         let finished = std::mem::replace(encoder, self.encoder(r, label));
         let ctx = StreamContext::from_renderer(r);
@@ -578,7 +582,7 @@ impl Segments {
         let mut finish_ms = 0.;
         for encoder in encoders {
             if r.errors.health().session.is_lost() { break; }
-            let (submission, elapsed) = Self::finish_encoder(&r.queue, encoder);
+            let (submission, elapsed) = Self::finish_encoder(&r.queue, encoder, #[cfg(test)] r.test_gpu_segment_times.as_deref());
             last = Some(submission);
             finish_ms += elapsed;
         }
@@ -587,17 +591,17 @@ impl Segments {
 
     /// Standalone preparation/install work keeps its existing single submission.
     pub(crate) fn submit(queue: &wgpu::Queue, encoder: wgpu::CommandEncoder) -> wgpu::SubmissionIndex {
-        Self::finish_encoder(queue, encoder).0
+        Self::finish_encoder(queue, encoder, #[cfg(test)] None).0
     }
 
     /// Publish queue writes or surface loss while polling, without recording work.
     pub(crate) fn flush(queue: &wgpu::Queue) -> wgpu::SubmissionIndex {
         let mut ownership = Ownership::default();
         ownership.publish();
-        Self::submit_commands(queue, &mut ownership, std::iter::empty())
+        Self::submit_commands(queue, &mut ownership, std::iter::empty(), #[cfg(test)] None)
     }
 
-    fn finish_encoder(queue: &wgpu::Queue, encoder: wgpu::CommandEncoder) -> (wgpu::SubmissionIndex, f64) {
+    fn finish_encoder(queue: &wgpu::Queue, encoder: wgpu::CommandEncoder, #[cfg(test)] probe: Option<&SubmissionProbe>) -> (wgpu::SubmissionIndex, f64) {
         let mut ownership = Ownership::default();
         ownership.record();
         // Streaming/interop uploads are queue writes made during preparation.
@@ -606,12 +610,13 @@ impl Segments {
         let command = encoder.finish();
         let finish_ms = start.elapsed().as_secs_f64() * 1000.;
         ownership.finish();
-        (Self::submit_commands(queue, &mut ownership, std::iter::once(command)), finish_ms)
+        (Self::submit_commands(queue, &mut ownership, std::iter::once(command), #[cfg(test)] probe), finish_ms)
     }
 
     fn submit_commands(
         queue: &wgpu::Queue, ownership: &mut Ownership,
         commands: impl ExactSizeIterator<Item = wgpu::CommandBuffer>,
+        #[cfg(test)] probe: Option<&SubmissionProbe>,
     ) -> wgpu::SubmissionIndex {
         ownership.submit(commands.len());
         profile_span!(_profile, "queue_submit");
@@ -619,6 +624,10 @@ impl Segments {
         crate::frame_profile::count("queue_submissions", 1);
         #[cfg(test)]
         SUBMISSIONS.with(|count| count.set(count.get() + 1));
+        #[cfg(test)]
+        if let Some(probe) = probe {
+            return probe.submit(queue, commands);
+        }
         queue.submit(commands)
     }
 }
@@ -897,7 +906,7 @@ impl Batch<'_> {
     fn submit_commands(&mut self, r: &crate::Renderer, commands: &mut Vec<wgpu::CommandBuffer>) -> anyhow::Result<wgpu::SubmissionIndex> {
         r.errors.check()?;
         self.submitted += commands.len();
-        let submission = Segments::submit_commands(&r.queue, &mut self.ownership, commands.drain(..));
+        let submission = Segments::submit_commands(&r.queue, &mut self.ownership, commands.drain(..), #[cfg(test)] r.test_gpu_segment_times.as_deref());
         r.errors.check()?;
         self.refill();
         Ok(submission)
@@ -1792,6 +1801,7 @@ mod tests {
     fn segments_on_submit_fires_once_on_first_submission_and_clears_on_begin_frame() {
         let (device, queue) = wgpu::Device::noop(&Default::default());
         let ctx = StreamContext {
+            probe: None,
             device: device.clone(),
             queue,
             errors: crate::gpu_memory::Errors::install(&device, Default::default()),
@@ -1833,3 +1843,34 @@ thread_local! {
 }
 #[cfg(test)]
 pub(crate) fn submission_count() -> usize { SUBMISSIONS.with(|count| count.get()) }
+
+// Bound the original submission including pending uploads. Extra GPU
+// markers would change native batch splitting and miss prepended writes.
+// Backlog and callback polling delay can make the bound conservative.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct SubmissionProbe {
+    pending: Mutex<Vec<(usize, mpsc::Receiver<f64>)>>,
+}
+
+#[cfg(test)]
+impl SubmissionProbe {
+    fn submit(&self, queue: &wgpu::Queue, commands: impl ExactSizeIterator<Item = wgpu::CommandBuffer>) -> wgpu::SubmissionIndex {
+        let (tx, rx) = mpsc::channel();
+        self.pending.lock().unwrap().push((commands.len(), rx));
+        let start = Instant::now();
+        let submission = queue.submit(commands);
+        queue.on_submitted_work_done(move || {
+            let _ = tx.send(start.elapsed().as_secs_f64() * 1000.);
+        });
+        submission
+    }
+
+    pub(crate) fn read(&self, r: &crate::Renderer) -> anyhow::Result<Vec<(usize, usize, f64, &'static str)>> {
+        let pending = std::mem::take(&mut *self.pending.lock().unwrap());
+        r.wait(None)?;
+        pending.into_iter().enumerate().map(|(index, (count, rx))| {
+            Ok((index, count, rx.recv()?, "host_completion_upper_bound"))
+        }).collect()
+    }
+}

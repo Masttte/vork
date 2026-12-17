@@ -71,7 +71,7 @@ mod tests {
     use super::*;
     #[test]
     fn image_reads_follow_helpers_branches_and_dynamic_addresses() -> Result<()> {
-        let abi=Abi {aov_count:0,context:Abi::spec_context(),closure:openpbr_fields()};
+        let abi=Abi::openpbr(0);
         for (source,expected) in [
             ("fn root()->vec4<f32>{return vec4(1.);}",Some(vec![])),
             ("fn helper(s:u32)->vec4<f32>{return vork_compositor_load(s,vec2(0));} fn root()->vec4<f32>{return helper(2u);}",Some(vec![2])),
@@ -84,7 +84,7 @@ mod tests {
     #[test]
     #[ignore = "requires pinned Slang"]
     fn ranked_coverage_reads_only_the_used_image() -> Result<()> {
-        let abi = Abi { aov_count: 0, context: Abi::spec_context(), closure: openpbr_fields() };
+        let abi = Abi::openpbr(0);
         let program = Compiler::discover().compile_composite_bound(
             &abi,
             "struct Inputs { Image ids; Image unused; }; float4 composite(CompositeContext c, Inputs i) { let pair=compositor_coverage(i.ids,int2(c.uv*c.size),2u); return float4(float(pair.id),pair.coverage,0.,1.); }",
@@ -100,10 +100,7 @@ mod tests {
     #[test]
     #[ignore = "requires pinned Slang"]
     fn reflected_composite_reads_image_and_defaults() -> Result<()> {
-        let abi = Abi { aov_count: 0,
-            context: Abi::spec_context(),
-            closure: openpbr_fields(),
-        };
+        let abi = Abi::openpbr(0);
         let program = Compiler::discover().compile_composite(&abi,
             "struct Inputs { float gain=1.; }; float4 composite(CompositeContext ctx, Inputs inputs) { float2 uv=ctx.uv; float2 size=ctx.size; float time=ctx.time;  return compositor_sample(uv)*inputs.gain; }",
             Path::new("composite-test.slang"), "test")?;

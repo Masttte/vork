@@ -3,12 +3,16 @@
 use crate::*;
 use std::sync::Arc;
 
+/// An animated input can hold its value while the shader clock advances.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Motion { Static, Material, Clock }
+
 pub(crate) struct Mesh {
     pub(crate) source: wgpu::Buffer,
     attributes: wgpu::Buffer,
     topology: wgpu::Buffer,
     count: u32,
-    pub(crate) timed: bool,
+    pub(crate) motion: Motion,
     point_vertices: u32,
     point_template: Vec<u32>,
     point_attributes: Option<wgpu::Buffer>,
@@ -41,7 +45,7 @@ impl Mesh {
         r: &Renderer,
         geometry: &geometry::Geometry,
         attributes: &[String],
-        timed: bool,
+        motion: Motion,
     ) -> Result<Arc<Self>> {
         ensure!(
             geometry.indices.len().is_multiple_of(3),
@@ -141,7 +145,7 @@ impl Mesh {
             attributes: storage("displacement attributes", bytemuck::cast_slice(&values)),
             topology: storage("displacement topology", bytemuck::cast_slice(&topology)),
             count,
-            timed,
+            motion,
             point_vertices, point_template, point_attributes,
         }))
     }
@@ -156,7 +160,11 @@ fn batch_capacity(limits: &wgpu::Limits) -> usize {
         .min(limits.max_compute_workgroups_per_dimension as usize / 3)
 }
 
+/// Absolute byte ranges of animated fields read by displacement, per material copy.
+pub(crate) type AnimatedInputs = std::collections::HashMap<usize, Vec<std::ops::Range<usize>>>;
+
 pub(crate) struct Pipeline {
+    animated: AnimatedInputs,
     initialize: wgpu::ComputePipeline,
     evaluate: wgpu::ComputePipeline,
     finish: wgpu::ComputePipeline,
@@ -167,6 +175,7 @@ pub(crate) struct Pipeline {
 impl Pipeline {
     pub(crate) fn new(
         r: &Renderer,
+        animated: AnimatedInputs,
         native_programs: &programs::Native,
         materials: &wgpu::BindGroupLayout,
         attributes: usize,
@@ -300,7 +309,7 @@ impl Pipeline {
             }))
         };
         Ok(Self {
-            attribute_poses,
+            animated, attribute_poses,
             initialize: compile("initialize")?,
             evaluate: compile("evaluate")?,
             finish: compile("finish")?,
@@ -449,7 +458,7 @@ struct Batch {
     jobs: Vec<usize>,
     count: u32,
     groups: [u32; 2],
-    timed: bool,
+    motion: Motion,
     point_vertices: u32,
 }
 pub(crate) struct Frame {
@@ -505,7 +514,7 @@ impl Batch {
         let count = (mesh.count/mesh.point_vertices.max(1)).div_ceil(constants::DEFORM_GROUP);
         let width = count.min(r.device.limits().max_compute_workgroups_per_dimension);
         Self { evaluated,attributes:attribute_input,bind, params, scratch, bounds_offset, readback, jobs: jobs.to_vec(), count: mesh.count,
-            groups: [width, count.div_ceil(width)], timed: mesh.timed,
+            groups: [width, count.div_ceil(width)], motion: mesh.motion,
             point_vertices: mesh.point_vertices }
     }
 }
@@ -607,8 +616,8 @@ pub(crate) fn evaluate(
             let params = Parameters {
                 count: batch.count,
                 material: objects[s.draws[i].object as usize].material_index[0],
-                time: if batch.timed { time + offset } else { 0. },
-                previous_time: if batch.timed {
+                time: if batch.motion == Motion::Clock { time + offset } else { 0. },
+                previous_time: if batch.motion == Motion::Clock {
                     if pose==2 {next_time+offset} else {previous_time + offset}
                 } else {
                     0.
@@ -632,12 +641,22 @@ pub(crate) fn evaluate(
         }
         // Logical jobs own dirty state, not the shared parameter table. A skin
         // update invalidates only its consumers, even when descriptors share a page.
-        let changed = if let Some(inputs)=predecessor_inputs {
-            let mut key=bytemuck::cast_slice(&parameters[i]).to_vec();
-            key.extend_from_slice(&inputs[i]);
-            if let Some(materials)=materials {changes.append_buffer_inputs(&materials.records,&mut key);}
-            changes.changed(values::ChangeKey::Displacement(i),&key)
-        } else {changes.changed(values::ChangeKey::Displacement(i),bytemuck::cast_slice(&parameters[i]))};
+        // Instance overrides are immutable and separate pose owners at install.
+        // A phased copy has its own input addresses. Keep clock and field inputs
+        // independent because both can change at the same sample time.
+        let fields = pipeline.animated.get(&(parameters[i][0].material as usize));
+        let params = bytemuck::cast_slice(&parameters[i]);
+        let mut key = Vec::new();
+        let inputs = if predecessor_inputs.is_some() || fields.is_some() {
+            key.extend_from_slice(params);
+            if let Some(inputs) = predecessor_inputs { key.extend_from_slice(&inputs[i]); }
+            if let Some(fields) = fields {
+                let records = &materials.context("animated displacement requires frame materials")?.records;
+                changes.append_buffer_ranges(records, fields, &mut key);
+            }
+            &key[..]
+        } else { params };
+        let changed = changes.changed(values::ChangeKey::Displacement(i), inputs);
         active[i] = (if frame.geometry.gpu_bounds.is_some() {!frame.published.load(std::sync::atomic::Ordering::Relaxed)} else {cached_bounds[i].is_none()}) || changed
             || skin.get(i).and_then(Option::as_ref).is_some_and(|skin|
                 changes.buffer_dirty(&skin.params) || changes.buffer_dirty(&skin.previous_params));
@@ -726,19 +745,20 @@ pub(crate) fn evaluate(
     r.errors.check()?;
     if !receipts.is_empty() {s.transients.publication_checks.lock().unwrap().push((submission.clone(),receipts));}
     let batches:Vec<_>=batches.into_iter().filter(|b|frames[b.jobs[0]].as_ref().unwrap().geometry.gpu_bounds.is_none()).collect();
-    if batches.is_empty() {return Ok(bounds);}
+    // Followers need the leader's bounds even on fully cached frames.
+    let share_bounds = |mut bounds: Vec<Option<(Vec3, Vec3)>>| {
+        for (i, draw) in s.draws.iter().enumerate() {
+            if let Some(leader) = draw.displacement_leader { bounds[i] = bounds[leader]; }
+        }
+        bounds
+    };
+    if batches.is_empty() {return Ok(share_bounds(bounds));}
     let (send, receive) = std::sync::mpsc::channel();
     for batch in &batches {
         let send = send.clone();
         batch.readback.map_async(wgpu::MapMode::Read, .., move |result| {
             let _ = send.send(result);
         });
-    }
-    if !active.iter().any(|active| *active) {
-        for (i, draw) in s.draws.iter().enumerate() {
-            if let Some(leader) = draw.displacement_leader { bounds[i] = bounds[leader]; }
-        }
-        return Ok(bounds);
     }
     r.wait(Some(submission))?;
     let decode = |key: u32| {
@@ -768,10 +788,7 @@ pub(crate) fn evaluate(
     if let Some(i) = invalid {
         anyhow::bail!("material displacement produced nonfinite geometry for draw {i}");
     }
-    for (i, draw) in s.draws.iter().enumerate() {
-        if let Some(leader) = draw.displacement_leader { bounds[i] = bounds[leader]; }
-    }
-    Ok(bounds)
+    Ok(share_bounds(bounds))
 }
 
 #[cfg(all(test, vork_private_tests))]

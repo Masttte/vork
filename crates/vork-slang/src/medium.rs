@@ -303,7 +303,7 @@ mod tail_tests {
     #[test]
     #[ignore = "requires pinned Slang"]
     fn scattering_proof_keeps_unknown_and_animated_inputs() -> Result<()> {
-        let abi=Abi {aov_count:0,context:Abi::spec_context(),closure:openpbr_fields()};
+        let abi=Abi::openpbr(0);
         for expression in ["i.amount", "i.amount*c.position.y", "i.amount*c.time"] {
             let source=format!("struct Inputs {{float amount=0.;}}; MediumCoefficients medium(MediumContext c,Inputs i) {{MediumCoefficients m;m.absorption=float3(.1);m.emission=float3(.2);m.scattering=float3({expression});return m;}}");
             let p=Compiler::discover().compile_medium(&abi,&source,Path::new("scatter-proof.slang"),"scatterproof")?;
@@ -336,7 +336,7 @@ mod tail_tests {
     #[test]
     #[ignore = "requires pinned Slang"]
     fn medium_clock_dependence_follows_coefficients() -> Result<()> {
-        let abi=Abi {aov_count:0,context:Abi::spec_context(),closure:openpbr_fields()};
+        let abi=Abi::openpbr(0);
         for (emission,expected) in [("i.energy",false),("i.energy*(1.+sin(c.time))",true),("0.*c.time+i.energy",false)] {
             let source=format!("struct Inputs {{float energy=1.;}}; MediumCoefficients medium(MediumContext c,Inputs i) {{MediumCoefficients m;m.emission=float3({emission});return m;}}");
             let p=Compiler::discover().compile_medium(&abi,&source,Path::new("medium-clock.slang"),"clock")?;
@@ -348,7 +348,7 @@ mod tail_tests {
     #[test]
     #[ignore = "requires pinned Slang"]
     fn height_program_has_a_finite_domain_majorant() -> Result<()> {
-        let abi=Abi { aov_count: 0,context:Abi::spec_context(),closure:openpbr_fields()};
+        let abi=Abi::openpbr(0);
         let source=include_str!("../tests/fixtures/fog-height.slang");
         let compiler=Compiler::discover();
         let program=compiler.compile_medium(&abi,source,Path::new("height-fog.slang"),"heightfog")?;
@@ -366,7 +366,7 @@ mod tail_tests {
     }
     #[test]
     fn authored_height_fixture_certifies_vacuum_channels() -> Result<()> {
-        let abi=Abi {aov_count:0,context:Abi::spec_context(),closure:openpbr_fields()};
+        let abi=Abi::openpbr(0);
         let source=include_str!("../../vork-scene/tests/fixtures/medium.slang");
         let program=Compiler::discover().compile_medium(&abi,source,Path::new("authored-height.slang"),"authoredheight")?;
         for (density,coefficients) in [(0.2,[0.;3]),(0.,[1.;3])] {
@@ -382,7 +382,7 @@ mod tail_tests {
     #[test]
     #[ignore = "requires pinned Slang"]
     fn imported_constant_volume_retains_homogeneous_tail() -> Result<()> {
-        let abi=Abi { aov_count: 0,context:Abi::spec_context(),closure:openpbr_fields()};
+        let abi=Abi::openpbr(0);
         for intensity in [0.,1.] {
             let source=format!("import blender.volume; struct Inputs {{}}; MediumCoefficients medium(MediumContext ctx,Inputs inputs) {{MediumPoint m;m.density=.05;m.color=float3(.8);m.blackbody_intensity={intensity:.1};return principled_volume(m);}}");
             let program=Compiler::discover().compile_medium(&abi,&source,Path::new("constant-volume.slang"),"constantvolume")?;
@@ -551,7 +551,7 @@ mod certificate_tests {
     #[test]
     #[ignore = "requires pinned Slang"]
     fn bounded_procedurals_certify_through_slang() -> Result<()> {
-        let abi = Abi { aov_count: 0, context: Abi::spec_context(), closure: openpbr_fields() };
+        let abi = Abi::openpbr(0);
         for (name, imports, density) in [
             ("puff", "", "exp(-20.*dot(c.position,c.position))"),
             ("factors", "", "exp(-dot(c.position,c.position))*smoothstep(-1.,1.,c.position.y)"),
@@ -569,7 +569,7 @@ mod certificate_tests {
     #[test]
     #[ignore = "requires pinned Slang"]
     fn sunbeam_math_certifies_through_the_slang_bridge() -> Result<()> {
-        let abi = Abi { aov_count: 0, context: Abi::spec_context(), closure: openpbr_fields() };
+        let abi = Abi::openpbr(0);
         for (tag, body, expected) in [
             ("swirl", "float3 p=clamp(c.position,-6.,6.); float t=c.time;
                 m.absorption=clamp(1.+i.swirl*(sin(p.x*.37+t*.21)+sin(p.z*.31-p.y*.13-t*.08)
@@ -597,7 +597,7 @@ mod certificate_tests {
     #[test]
     #[ignore = "requires pinned Slang"]
     fn animated_float_vector_and_integer_words_keep_their_numeric_ranges() -> Result<()> {
-        let abi = Abi { aov_count: 0, context: Abi::spec_context(), closure: openpbr_fields() };
+        let abi = Abi::openpbr(0);
         let source = "struct Inputs {float2 drift; int count; uint extra;};
             MediumCoefficients medium(MediumContext c, Inputs i) {
                 MediumCoefficients m;
@@ -625,7 +625,7 @@ mod certificate_tests {
     #[ignore="requires pinned Slang"]
     fn axis_falloff_with_supplied_inputs_certifies_in_a_world_carrier()->Result<()> {
         // Sizzle n-robot's sun-shaft dust: Gaussian falloff from an axis.
-        let abi=Abi {aov_count:0,context:Abi::spec_context(),closure:openpbr_fields()};
+        let abi=Abi::openpbr(0);
         let source="struct Inputs {float density=0.2; float3 origin=float3(2.2,0.96,0.); float3 dir=float3(-0.877,-0.408,-0.252); float radius=0.35; float3 color=float3(1.,0.97,0.92);};
             MediumCoefficients medium(MediumContext ctx,Inputs i) {
                 float3 p=ctx.world_position-i.origin;
@@ -656,7 +656,7 @@ mod certificate_tests {
     #[ignore="requires pinned Slang"]
     fn normalising_divide_certifies_like_its_divide_free_form()->Result<()> {
         // Sizzle n-ink's repro: a colour normalised by its own density.
-        let abi=Abi {aov_count:0,context:Abi::spec_context(),closure:openpbr_fields()};
+        let abi=Abi::openpbr(0);
         let program=|tag:&str,mix:&str| {
             let source=format!("struct Inputs {{ float r = 0.5; float3 indigo = float3(0.10, 0.16, 0.85); float3 vermilion = float3(0.92, 0.22, 0.06); }};
                 float crisp(float c, float knee) {{ return c * c / (c + knee); }}
@@ -676,8 +676,9 @@ mod certificate_tests {
             m.scattering = 200.0 * d * col; m.absorption = 200.0 * d * (1.0 - col);")?)?;
         let plain=bound(&program("nodivide","float3 col = d * float3(0.1,0.2,0.9);
             m.scattering = 200.0 * col; m.absorption = 200.0 * (d - col);")?)?;
-        // True peak 200 at the centre; the interval sum of the two halves is 380 in both forms.
-        assert!(plain>=380. && plain<380.001 && divide>=380. && divide<plain*1.0001,"{divide} vs {plain}");
+        // Both forms reach 200 at the centre. Refining the shared density can
+        // tighten the independent coefficient sum of 380 for either form.
+        assert!((200.0..234.0).contains(&plain) && divide>=200. && divide<plain*1.0001,"{divide} vs {plain}");
         // Two concentrations mixed by their total, which Slang splits into
         // single-store locals; one passes through a ratio helper.
         let mixed=bound(&program("mix","float a = d; float b = crisp(saturate(ctx.position.x + 0.5), 0.04);
@@ -689,7 +690,7 @@ mod certificate_tests {
     #[test]
     #[ignore = "requires pinned Slang"]
     fn complementary_medium_coefficients_share_a_carrier_bound() -> Result<()> {
-        let abi = Abi { aov_count: 0, context: Abi::spec_context(), closure: openpbr_fields() };
+        let abi = Abi::openpbr(0);
         for blend in ["a * (1.0 - t) + b * t", "lerp(a, b, t)"] {
             let source = format!("import blender.volume;
                 struct Inputs {{}};
@@ -712,7 +713,7 @@ mod certificate_tests {
     #[ignore="requires pinned Slang"]
     fn sampled_peak_measures_a_loose_proof()->Result<()> {
         // x*1000*(1-x) peaks at 250 for x = 1/2; intervals prove 1000.
-        let abi=Abi {aov_count:0,context:Abi::spec_context(),closure:openpbr_fields()};
+        let abi=Abi::openpbr(0);
         let source="struct Inputs {}; MediumCoefficients medium(MediumContext c,Inputs i) {
             float x=saturate(c.position.x);
             MediumCoefficients m={}; m.absorption=float3(x*1000.*(1.-x)); return m;}";
@@ -726,7 +727,7 @@ mod certificate_tests {
     #[test]
     #[ignore="requires pinned Slang"]
     fn compiled_certificate_covers_inputs_helpers_time_and_unsampled_peak()->Result<()> {
-        let abi=Abi {aov_count:0,context:Abi::spec_context(),closure:openpbr_fields()};
+        let abi=Abi::openpbr(0);
         let source="struct Inputs {float amplitude=1000.;}; float peak(float x,float time) {return x>.01 && x<.02 ? 1.+time : 0.;} MediumCoefficients medium(MediumContext c,Inputs i) {MediumCoefficients m;m.absorption=float3(i.amplitude*peak(c.position.x,c.time));return m;}";
         let p=Compiler::discover().compile_medium(&abi,source,Path::new("certified-peak.slang"),"peak")?;
         let words=p.inputs.pack(&BTreeMap::new(),|_,_|unreachable!())?;
@@ -737,7 +738,7 @@ mod certificate_tests {
     #[test]
     #[ignore="requires pinned Slang"]
     fn world_position_retains_spatial_dependency()->Result<()> {
-        let abi=Abi {aov_count:0,context:Abi::spec_context(),closure:openpbr_fields()};
+        let abi=Abi::openpbr(0);
         let p=Compiler::discover().compile_medium(&abi,"struct Inputs {}; MediumCoefficients medium(MediumContext c,Inputs i) {MediumCoefficients m;m.emission=c.world_position;return m;}",Path::new("world-coordinates.slang"),"worldcoordinates")?;
         assert!(!p.homogeneous_for_inputs(&abi,&[])?);
         Ok(())
@@ -750,7 +751,7 @@ mod principled_certificate_tests {
     #[test]
     #[ignore="requires pinned Slang"]
     fn converted_volume_coefficients_are_certified()->Result<()> {
-        let abi=Abi {aov_count:0,context:Abi::spec_context(),closure:openpbr_fields()};
+        let abi=Abi::openpbr(0);
         let source="import blender.volume; struct Inputs {}; MediumCoefficients medium(MediumContext c,Inputs i) {MediumPoint m={};m.density=.8+.4*c.position.z;return principled_volume(m);}";
         let p=Compiler::discover().compile_medium(&abi,source,Path::new("converted-volume.slang"),"converted")?;
         let bound=p.extinction_majorant(&abi,&[],[[-0.5,0.5];3],[0.,1.])?;
@@ -765,7 +766,7 @@ mod arithmetic_contract_tests {
     #[test]
     #[ignore="requires pinned Slang; verifies the certificate's native arithmetic contract"]
     fn certified_operations_preserve_order_in_spirv_and_metal()->Result<()> {
-        let abi=Abi {aov_count:0,context:Abi::spec_context(),closure:openpbr_fields()};
+        let abi=Abi::openpbr(0);
         let source="struct Inputs {float a=16777216.;float b=-16777216.;float c=-1.;float d=-.5;float e=1.5;}; MediumCoefficients medium(MediumContext c,Inputs i) {MediumCoefficients m;float sum=(((i.a+i.b)+i.c)+i.d)+i.e;m.absorption=float3(sum+max(c.position.x,0.));return m;}";
         let p=Compiler::discover().compile_medium(&abi,source,Path::new("ordered-medium.slang"),"ordered")?;
         let words=p.inputs.pack(&BTreeMap::new(),|_,_|unreachable!())?;
@@ -812,7 +813,7 @@ mod identity_and_grid_tests {
     #[test]
     #[ignore="requires pinned Slang"]
     fn coefficient_analysis_survives_native_specialization() -> Result<()> {
-        let abi=Abi {aov_count:0,context:Abi::spec_context(),closure:openpbr_fields()};
+        let abi=Abi::openpbr(0);
         let mut p=Compiler::discover().compile_medium(&abi,"struct Inputs {}; MediumCoefficients medium(MediumContext c,Inputs i) {MediumCoefficients m;m.absorption=float3(exp(-c.position.y));return m;}",Path::new("renamed-medium.slang"),"renamed")?;
         p.native_point.push_str("_homogeneous");
         assert!(!p.homogeneous_for_inputs(&abi,&[])?);
@@ -824,7 +825,7 @@ mod identity_and_grid_tests {
     #[test]
     #[ignore="requires pinned Slang"]
     fn sparse_grid_analysis_remains_conservative() -> Result<()> {
-        let abi=Abi {aov_count:0,context:Abi::spec_context(),closure:openpbr_fields()};
+        let abi=Abi::openpbr(0);
         let source="import std.grid; struct Inputs {FloatGrid density;VectorGrid color;}; MediumCoefficients medium(MediumContext c,Inputs i) {MediumCoefficients m;float d=max(sample_grid(i.density,c.position),0.);float3 a=max(sample_grid(i.color,c.position),0.);m.scattering=d*a;m.absorption=d*max(1.-a,0.);m.emission=.1*a;return m;}";
         let p=Compiler::discover().compile_medium(&abi,source,Path::new("sparse-medium.slang"),"sparse")?;
         // Grid payloads live beyond the reflected numeric input words.
@@ -841,7 +842,7 @@ mod dense_certificate_tests {
     #[test]
     #[ignore="requires pinned Slang"]
     fn blackbody_guide_preserves_temperature_dependent_intensity() -> Result<()> {
-        let abi = Abi { aov_count: 0, context: Abi::spec_context(), closure: openpbr_fields() };
+        let abi = Abi::openpbr(0);
         let source = "import std.color; import std.grid; struct Inputs { FloatGrid heat; }; MediumCoefficients medium(MediumContext c,Inputs i) { MediumCoefficients m={}; float t=293.+max(0.,sample_grid(i.heat,c.position)); float ratio=t/1500.; m.emission=(smoothstep(800.,1200.,t)*ratio*ratio*ratio*ratio)*blackbody(t); return m; }";
         let program = Compiler::discover().compile_medium(&abi, source, Path::new("blackbody-guide.slang"), "thermal")?;
         let eval = program.bounds_evaluator(&abi)?;
@@ -862,7 +863,7 @@ mod dense_certificate_tests {
     #[test]
     #[ignore="requires pinned Slang"]
     fn stock_fire_medium_certifies_tight_extinction_and_planck_emission_bounds() -> Result<()> {
-        let abi = Abi { aov_count: 0, context: Abi::spec_context(), closure: openpbr_fields() };
+        let abi = Abi::openpbr(0);
         let source = include_str!("../../../libraries/sim/smoke/fire_medium.slang");
         let program = Compiler::discover().compile_medium(&abi, source, Path::new("fire_medium.slang"), "stockfire")?;
         let eval = program.bounds_evaluator(&abi)?;
@@ -917,7 +918,7 @@ mod dense_certificate_tests {
     #[test]
     #[ignore = "requires pinned Slang"]
     fn stock_smoke_medium_certifies_tight_extinction_bound_with_dual_rest_detail() -> Result<()> {
-        let abi = Abi { aov_count: 0, context: Abi::spec_context(), closure: openpbr_fields() };
+        let abi = Abi::openpbr(0);
         let source = include_str!("../../../libraries/sim/smoke/medium.slang");
         let program = Compiler::discover().compile_medium(&abi, source, Path::new("medium.slang"), "stocksmoke")?;
         let eval = program.bounds_evaluator(&abi)?;
@@ -961,7 +962,7 @@ mod dense_certificate_tests {
     #[test]
     #[ignore="requires pinned Slang"]
     fn warped_grid_lookup_keeps_global_emission_support()->Result<()> {
-        let abi=Abi {aov_count:0,context:Abi::spec_context(),closure:openpbr_fields()};
+        let abi=Abi::openpbr(0);
         let tile=[[-1.,-0.5];3];
         for (tag,pos,expected) in [("local","c.position",2.),("warped","-c.position",10.)] {
             let source=format!("import std.grid; struct Inputs {{FloatGrid heat;}}; MediumCoefficients medium(MediumContext c,Inputs i) {{MediumCoefficients m; m.emission=float3(sample_grid(i.heat,{pos})); return m;}}");
@@ -978,8 +979,26 @@ mod dense_certificate_tests {
     }
     #[test]
     #[ignore="requires pinned Slang"]
+    fn medium_certifies_color_ramp_with_an_interior_peak() -> Result<()> {
+        let abi = Abi::openpbr(0);
+        let source = r#"import std.color;
+            struct Inputs {};
+            MediumCoefficients medium(MediumContext c, Inputs i) {
+                RampStop stops[3] = {{0., float4(1.)}, {0.4, float4(5.)}, {1., float4(2.)}};
+                MediumCoefficients m;
+                m.absorption = color_ramp(saturate(c.position.x), stops).rgb;
+                return m;
+            }"#;
+        let program = Compiler::discover().compile_medium(&abi, source, Path::new("ramp.slang"), "ramp")?;
+        let bound = program.extinction_majorant(&abi, &[], [[-1., 1.]; 3], [0., 1.])?;
+        assert!((5.0..5.001).contains(&bound), "interior ramp peak: {bound}");
+        Ok(())
+    }
+
+    #[test]
+    #[ignore="requires pinned Slang"]
     fn dense_interpolation_encloses_complete_nonlinear_expression()->Result<()> {
-        let abi=Abi {aov_count:0,context:Abi::spec_context(),closure:openpbr_fields()};
+        let abi=Abi::openpbr(0);
         let source="import std.grid; struct Inputs {FloatGrid density;}; MediumCoefficients medium(MediumContext c,Inputs i) {MediumCoefficients m;float d=sample_grid(i.density,c.position);m.absorption=float3(d*(1.-d));return m;}";
         let p=Compiler::discover().compile_medium(&abi,source,Path::new("dense-proof.slang"),"denseproof")?;
         let mut words=p.inputs.pack(&BTreeMap::from([("density".into(),serde_json::json!({"grid":"d"}))]),|_,_|Ok(p.inputs.words as u32))?;
@@ -997,7 +1016,7 @@ mod dense_certificate_tests {
     #[ignore="requires pinned Slang"]
     fn smoothstep_pow_and_hash_noise_density_certify_tight_majorants() -> Result<()> {
         // Issue #6322: Forge smoothstep / pow density shaping and Cabin 3D bit-hash noise.
-        let abi = Abi { aov_count: 0, context: Abi::spec_context(), closure: openpbr_fields() };
+        let abi = Abi::openpbr(0);
         let certify_grid = |tag: &str, source: &str, d_hi: f32| -> Result<f32> {
             let p = Compiler::discover().compile_medium(&abi, source, Path::new("issue6322.slang"), tag)?;
             let slot = p.inputs.words;
@@ -1075,7 +1094,7 @@ mod renamed_native_tests {
     #[test]
     #[ignore = "requires pinned Slang"]
     fn native_alias_does_not_change_analysis_entry() -> Result<()> {
-        let abi=Abi {aov_count:0,context:Abi::spec_context(),closure:openpbr_fields()};
+        let abi=Abi::openpbr(0);
         let source="struct Inputs {}; MediumCoefficients medium(MediumContext c,Inputs i) {MediumCoefficients m;m.absorption=float3(.5+clamp(c.position.y,0.,1.));return m;}";
         let mut p=Compiler::discover().compile_medium(&abi,source,Path::new("alias-medium.slang"),"alias")?;
         p.native_point=format!("{}_{}",p.native_point,"installed".repeat(20));
@@ -1118,7 +1137,7 @@ mod include_tests {
     }
     "#;
         let compiler = Compiler::discover();
-        let abi = Abi { aov_count: 0, context: Abi::spec_context(), closure: openpbr_fields() };
+        let abi = Abi::openpbr(0);
         fs::write(&header, "float density(float x) { return abs(sin(x)); }")?;
         let first = compiler.prepare_program(&abi, source, &origin)?.receipt();
         let program = compiler.with_identity(&first).compile_medium(&abi, source, &origin, "included")?;
@@ -1232,7 +1251,7 @@ MediumCoefficients medium(MediumContext c, Inputs i) {
     #[ignore = "requires pinned Slang toolchain"]
     fn medium_work_proof_accepts_hash_and_target_words_in_comments() -> Result<()> {
         let root = Workspace::new()?;
-        let abi = Abi { aov_count: 0, context: Abi::spec_context(), closure: openpbr_fields() };
+        let abi = Abi::openpbr(0);
         let compiler = Compiler::discover();
 
         let standalone = r#"

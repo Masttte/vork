@@ -133,10 +133,14 @@ float solvePair(float tickDuration, uint pair, bool warmStart, bool refine, bool
             continue;
         }
         float3 relative = second.v - first.v + cross(second.w,rb) - cross(first.w,ra);
+        float2 targets = target_speed_load(slot);
+        float residual = (physical ? targets.x : targets.y) - dot(n,relative);
+        // An unloaded, separating point stays at zero under the unilateral
+        // projection. Its friction cone also has zero radius.
+        if (residual <= 0. && accumulated == 0. && all(tangent == 0.)) continue;
         float kn = dot(n, response(first,ra,n) + response(second,rb,n));
         if (!(kn > 1e-30) || !finiteScalar(kn)) continue;
-        float2 targets = target_speed_load(slot);
-        float next = max(0., accumulated + ((physical ? targets.x : targets.y) - dot(n,relative)) / kn);
+        float next = max(0., accumulated + residual / kn);
         if (!finiteScalar(next)) continue;
         float3 normalChange = n * (next - accumulated);
         applyImpulse(first, ra, -normalChange);

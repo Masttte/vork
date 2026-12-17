@@ -1,7 +1,7 @@
 {
   "product": "vork",
   "repository": "voyager-so/vork",
-  "license": "LicenseRef-vork-Preview",
+  "license": "MIT OR Apache-2.0",
   "copyright": "See LICENSE",
   "require_vdb": true,
   "vorkUpdate": { "reason": "", "regression": false }

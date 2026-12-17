@@ -14,13 +14,14 @@ import material;
 #endif
 import frame;
 import vork_constants;
+import geometry_scale;
 import loop_bound;
 import output_diagnostics;
 TraceHit geometric_trace<G:IHitGeometry>(G g,RaytracingAccelerationStructure scene,float3 origin,float3 direction,float minimum,float maximum,uint mask,uint object) {
     TraceHit h={};h.distance=-1.;h.object_id=0xffffffffu;h.instance_index=0xffffffffu;h.primitive_id=0xffffffffu;
-    let scale=max(abs(direction.x),max(abs(direction.y),abs(direction.z)));
+    let scale=geometry_component_scale(direction);
     let magnitude=length(direction/scale);
-    if((mask&255u)==0u || !all(isfinite(origin)) || !all(isfinite(direction)) || !(scale>0.) || !isfinite(magnitude) || !isfinite(minimum) || !isfinite(maximum) || minimum<0. || maximum<minimum) {return h;}
+    if((mask&255u)==0u || !all(isfinite(origin)) || !all(isfinite(direction)) || !(scale>0.) || !(magnitude>0.) || !isfinite(magnitude) || !isfinite(minimum) || !isfinite(maximum) || minimum<0. || maximum<minimum) {return h;}
     let axis=(direction/scale)/magnitude;
     add_counter64(shader_errors,REG_TRACE_RAYS_WORD,1u);
     RayDesc ray;ray.Origin=origin;ray.Direction=axis;ray.TMin=minimum;ray.TMax=maximum;
@@ -28,20 +29,19 @@ TraceHit geometric_trace<G:IHitGeometry>(G g,RaytracingAccelerationStructure sce
 #ifdef VORK_NATIVE_CURVES
     var curves=curve_crossing_state();
 #endif
-#ifdef VORK_COMPUTE_HIDDEN_COLLIDERS
-    let ray_flags=RAY_FLAG_FORCE_NON_OPAQUE;
+#ifdef VORK_COMPUTE_TRACE_TABLES
+    let hidden_colliders=frame.integrator.x!=0u;
 #else
-    let ray_flags=object==0xffffffffu ? RAY_FLAG_FORCE_OPAQUE : RAY_FLAG_FORCE_NON_OPAQUE;
+    let hidden_colliders=false;
 #endif
+    let ray_flags=object==0xffffffffu && !hidden_colliders ? RAY_FLAG_FORCE_OPAQUE : RAY_FLAG_FORCE_NON_OPAQUE;
     query.TraceRayInline(scene,ray_flags,mask&255u,ray);
     let candidates_allowed=ray_query_candidate_allowance();
     var progress=ray_query_progress(candidates_allowed);
     for(uint candidates=0u;query.Proceed();candidates++) {
         if(ray_query_exhausted(candidates,candidates_allowed,REG_LOOP_SITE_GEOMETRIC_TRACE,progress)) return h;
         ray_query_observe(progress,candidates,query.CandidateInstanceIndex(),query.CandidatePrimitiveIndex());
-#ifdef VORK_COMPUTE_HIDDEN_COLLIDERS
-        if((objects[query.CandidateInstanceID()].metadata.y&255u)==0u && (mask&0x100u)==0u) continue;
-#endif
+        if(hidden_colliders && (mask&0x100u)==0u && (objects[query.CandidateInstanceID()].metadata.y&255u)==0u) continue;
         if(object!=0xffffffffu && uint(objects[query.CandidateInstanceID()].opacity.y)!=object) continue;
         if(query.CandidateType()==CANDIDATE_NON_OPAQUE_TRIANGLE) {
             query.CommitNonOpaqueTriangleHit();
@@ -59,11 +59,11 @@ TraceHit geometric_trace<G:IHitGeometry>(G g,RaytracingAccelerationStructure sce
             if(!point_surface_kind(kind)) continue;
             let pose=point_pose<G>(g,record,query.CandidatePrimitiveIndex());
             float t;
+            let object_ray=candidate_object_ray(query);
             let found=kind==REG_HIT_KIND_DISC
                 ? point_disc_hit(pose.xyz,pose.w,point_disc_normal<G>(g,record,query.CandidatePrimitiveIndex()),
-                    query.CandidateObjectRayOrigin(),query.CandidateObjectRayDirection(),minimum,maximum_t,t)
-                : intersect_point_sphere(pose.xyz,pose.w,
-                    query.CandidateObjectRayOrigin(),query.CandidateObjectRayDirection(),minimum,maximum_t,t);
+                    object_ray.origin,object_ray.direction,minimum,maximum_t,t)
+                : intersect_point_sphere(pose.xyz,pose.w,object_ray.origin,object_ray.direction,minimum,maximum_t,t);
             if(found) query.CommitProceduralPrimitiveHit(t);
         }
     }

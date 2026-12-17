@@ -36,10 +36,55 @@ pub fn finalize<S: AsRef<OsStr>>(args: &[S], code: Vec<u8>) -> Result<Vec<u8>> {
     // bounds its own optimization graph; the hint is not semantics. With it,
     // scene-linked path stages never returned from a dispatch on M5 Max
     // (#2580, bisected there) and the GPU watchdog can freeze the machine.
-    // The 3D revert to 0.6.1 (#2708) dropped this; restored here.
+    // The 3D revert to 0.6.1 (#2708) dropped this; restored here. The one
+    // exception is per device: `for_architecture`.
     let source = source.replace("\r\n", "\n");
     let source = source.replace("__attribute__((noinline))\n", "").replace("__attribute__((noinline))", "");
     Ok(source.into_bytes())
+}
+
+/// Apple GPU architectures (`MTLArchitecture` name prefixes) whose compiler miscompiles
+/// the dense-field march (`implicit_grid_hit`, implicit_grid.slang) when it inlines it
+/// into the large scene kernels: M1 (AGX G13) and M2 (G14) families, macOS 26. There the
+/// inlined `implicit_cell_next` returns its speculative `true` after the interval loop
+/// exits without a root (the loop's head exit gets a state code nothing after the loop
+/// tests; disassembly in #6664), so every cell that straddles zero reports a root at its
+/// entry: shadow walks through implicit fields ran thousands of crossings, frames were
+/// refused or rendered wrong water. Compiled as its own function the march is correct on
+/// both. M4 (G16) compiles the inlined march correctly and keeps it inlined, as does every
+/// other GPU, so none of them sees a call (#2580: calls in precise path stages hung M5 Max).
+pub const INLINED_MARCH_MISCOMPILED: &[&str] = &["applegpu_g13", "applegpu_g14"];
+
+/// The source to compile for a GPU architecture, when it differs from the finalized one.
+pub fn for_architecture(source: &str, architecture: &str) -> Option<String> {
+    if !INLINED_MARCH_MISCOMPILED.iter().any(|prefix| architecture.starts_with(prefix)) { return None; }
+    outlined_variant(source)
+}
+
+/// Slang preserves the source marker on every specialization. Only file-scope
+/// declarations get the attribute. Calls in function bodies remain untouched.
+/// Package preparation and runtime selection use the same transformation.
+pub fn outlined_variant(source: &str) -> Option<String> {
+    const MARKER: &str = "vork_device_call_";
+    if !source.contains(MARKER) { return None; }
+    let mut depth = 0usize;
+    let mut out = String::new();
+    let mut start = 0;
+    for (offset, token) in tokens(source) {
+        match token {
+            "{" => depth += 1,
+            "}" => depth = depth.saturating_sub(1),
+            name if depth == 0 && name.starts_with(MARKER) => {
+                out.push_str(&source[start..offset]);
+                out.push_str("__attribute__((noinline)) ");
+                start = offset;
+            }
+            _ => {}
+        }
+    }
+    if start == 0 { return None; }
+    out.push_str(&source[start..]);
+    Some(out)
 }
 
 /// Tokens with their byte offsets; comments, strings and preprocessor lines are skipped.
@@ -355,12 +400,41 @@ float4 shadow_0(array<float3, int(3)> p_0, const Hit_0 thread* hit_0, texture2d<
     fn no_noinline_function_reaches_apples_compiler() {
         const SOURCE: &str = "__attribute__((noinline))\nuint f(uint x)\n{\n    return x;\n}\n\
             __attribute__((noinline)) uint g(uint x) { return f(x); }\n";
-        let metal = String::from_utf8(finalize(&["-target", "metal", "-fp-mode", "precise"], SOURCE.into()).unwrap()).unwrap();
-        assert!(!metal.contains("noinline"), "{metal}");
-        assert!(metal.contains("uint f(uint x)") && metal.contains("uint g(uint x) { return f(x); }"), "{metal}");
+        for args in [&["-target", "metal", "-fp-mode", "precise"][..], &["-target", "metal", "-O2"][..]] {
+            let metal = String::from_utf8(finalize(args, SOURCE.into()).unwrap()).unwrap();
+            assert!(!metal.contains("noinline"), "{metal}");
+            assert!(metal.contains("uint f(uint x)") && metal.contains("uint g(uint x) { return f(x); }"), "{metal}");
+        }
         let spirv = String::from_utf8(finalize(&["-target", "spirv"], SOURCE.into()).unwrap()).unwrap();
         assert_eq!(spirv, SOURCE);
     }
+
+    /// #6664: only M1- and M2-family GPUs compile the dense-field march as a call; every
+    /// specialization, declaration or definition, in both math modes. Call sites and
+    /// other functions do not change, and other architectures keep the finalized source.
+    #[test]
+    fn m1_and_m2_families_keep_the_field_march_a_call() {
+        const SOURCE: &str = "inline Hit<T>\n  vork_device_call_march_specialized (uint x);\n\
+            Hit<T> /* comment */ vork_device_call_march_specialized(uint x) { return {}; }\n\
+            Hit<T> f() { return vork_device_call_march_specialized(0); }\n";
+        for args in [&["-target", "metal", "-O2"][..], &["-target", "metal", "-fp-mode", "precise"][..]] {
+            let finalized = String::from_utf8(finalize(args, SOURCE.into()).unwrap()).unwrap();
+            assert!(!finalized.contains("noinline"), "{finalized}");
+            for architecture in ["applegpu_g15g", "applegpu_g16g", "applegpu_g17s", ""] {
+                assert_eq!(for_architecture(&finalized, architecture), None, "{architecture}");
+            }
+            for architecture in ["applegpu_g13g", "applegpu_g14g", "applegpu_g14s"] {
+                let g14 = for_architecture(&finalized, architecture).unwrap();
+                assert_eq!(g14, finalized.replacen("vork_device_call_", "__attribute__((noinline)) vork_device_call_", 2));
+            }
+        }
+        assert_eq!(for_architecture("uint f(uint x)\n{\n    return x;\n}\n", "applegpu_g14g"), None);
+        // Package preparation ships exactly the variant those devices look up.
+        let finalized = String::from_utf8(finalize(&["-target", "metal", "-O2"], SOURCE.into()).unwrap()).unwrap();
+        assert_eq!(outlined_variant(&finalized), for_architecture(&finalized, "applegpu_g13g"));
+        assert_eq!(outlined_variant("uint f(uint x)\n{\n    return x;\n}\n"), None);
+    }
+
     const AS: &str = "metal::raytracing::acceleration_structure<metal::raytracing::instancing>";
 
     #[test]

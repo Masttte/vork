@@ -59,6 +59,30 @@ fn tilted_map(root: &Path) -> Result<()> {
 
 #[test]
 #[ignore = "requires pinned Slang and Vulkan ray queries"]
+fn generated_on_flat_surface_is_centered() -> Result<()> {
+    let renderer = crate::test_renderer()?;
+    let root = directory("generated-flat")?;
+    let mut input = slab();
+    input["images"].as_object_mut().unwrap().remove("normal");
+    input["render"]["settings"]["samples"] = json!(4);
+    input["programs"]["mapped"]["source"] = json!(r#"import vork;
+        struct Inputs {};
+        Closure surface(ShadingContext ctx, Inputs p) {
+            return unlit(float3(object_to_generated(ctx, float3(ctx.rest_position.xy, 0.)).z));
+        }"#);
+    input["materials"]["m"] = json!({"program":"mapped"});
+    for (height, expected) in [(0., 0.5), (1e-6, 0.475)] {
+        input["buffers"]["p"]["data"][2][2] = json!(height);
+        let pixels = render(&renderer, input.clone(), &root)?;
+        let measured = pixels[8*16+8][0];
+        assert!((measured - expected).abs() < 0.001, "height {height}: {measured}");
+    }
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires pinned Slang and Vulkan ray queries"]
 fn minified_normals_converge_to_texel_response() -> Result<()> {
     let r = crate::test_renderer()?;
     let root=directory("minification")?;

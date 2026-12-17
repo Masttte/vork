@@ -14,7 +14,7 @@ fn studio_contact_shadows_cover_partial_msaa_receivers() -> Result<()> {
         },
         ..ReadbackOutputs::default()
     };
-    let render = |fused: bool, strength: f32, key_direction: [f32; 3], near_plane: bool, weak_caster: Option<bool>| -> Result<FrameOutput> {
+    let render_grid = |portrait: bool, custom: bool, preview: bool, fused: bool, strength: f32, key_direction: [f32; 3], near_plane: bool, weak_caster: Option<bool>| -> Result<FrameOutput> {
         // At column 32 the receiver covers the right half of each pixel.
         // The nearer rectangle lies in the path of the camera-relative key
         // and covers only the right half of column 40. Sample zero misses
@@ -48,6 +48,30 @@ fn studio_contact_shadows_cover_partial_msaa_receivers() -> Result<()> {
                 "blocker":{"type":"vec3","data":[[0.53125,-1,blocker_z],[0.5625,-1,blocker_z],[0.5625,1,blocker_z],[0.53125,1,blocker_z]]}
             }
         });
+        if portrait {
+            fixture["nodes"][3]["translation"] = json!([-0.25, 0, 0]);
+            fixture["nodes"][2]["translation"] = json!([-0.28125, 0, 0.1]);
+        }
+        if custom {
+            fixture["nodes"][0]["material"] = json!({"program":"fixed"});
+            fixture["programs"] = json!({"fixed":{"source":r#"
+                struct Inputs {};
+                CameraRay camera(CameraContext ctx, Inputs i) {
+                    CameraRay r;
+                    r.origin = ctx.origin + (ctx.uv.x-.5)*ctx.right + (2.-4.*ctx.uv.y)*ctx.up;
+                    r.direction = ctx.forward;
+                    r.t_min = 1.;
+                    r.t_max = 9.;
+                    return r;
+                }
+                CameraCalibration camera_calibration(float aspect, float focus, float time, Inputs i) {
+                    CameraCalibration c;
+                    c.screen = float4(2., .5, 0., 0.);
+                    c.clip = float4(1., 9., 1., 1.);
+                    return c;
+                }
+            "#}});
+        }
         if let Some(casts) = weak_caster {
             fixture["nodes"].as_array_mut().unwrap().push(json!({
                 "name":"weak","type":"mesh","geometry":"blocker",
@@ -55,6 +79,10 @@ fn studio_contact_shadows_cover_partial_msaa_receivers() -> Result<()> {
             }));
         }
         let mut scene: Scene = vork_scene::v2::from_test_value(fixture)?;
+        if portrait {
+            scene.render.preview_film = preview.then_some(if custom { [64, 128] } else { [32, 128] });
+            scene.render.resolution = [16, 32];
+        }
         scene.render.settings.object_grey = true;
         scene.render.settings.clay_albedo = 0.5;
         scene.render.settings.base_color_emission = true;
@@ -91,6 +119,7 @@ fn studio_contact_shadows_cover_partial_msaa_receivers() -> Result<()> {
         slot.submit_outputs(&installed, &renderer, 0., readback)?;
         slot.collect(&renderer)
     };
+    let render = |fused, strength, key, near, weak| render_grid(false, false, false, fused, strength, key, near, weak);
     let key = [1., 0., 0.6];
     let unshadowed = render(false, 0., key, false, None)?;
     let standalone = render(false, 1., key, false, None)?;
@@ -138,5 +167,24 @@ fn studio_contact_shadows_cover_partial_msaa_receivers() -> Result<()> {
             .map(|i| red(&lit, i) - red(&shadow, i)).fold(0_f32, f32::max);
         assert!(strongest > 0.001, "{description}: maximum receiver shadow {strongest}");
     }
+    // A quarter-scale portrait hits the 16-column floor. The 4 m
+    // vertical span still gives 1.8 m reach. Move the blocker inside the
+    // 1 m wide film, keeping the key nearly tangent to the receiver.
+    let preview = |strength| render_grid(true, false, true, true, strength, [1., 0., 0.12], false, None);
+    let lit = preview(0.)?;
+    let shadow = preview(1.)?;
+    let strongest = (12..20).flat_map(|y| (8..12).map(move |x| y * 16 + x))
+        .map(|i| red(&lit, i) - red(&shadow, i)).fold(0_f32, f32::max);
+    assert!(strongest > 0., "portrait preview lost contact shadow");
+    // The same projected rectangle on a 1:2 film has non-square pixels.
+    // A proportional preview must reproduce the native grid, including
+    // its horizontal 1/16 m spacing and 0.9 m reach.
+    let fixed = |preview| render_grid(true, true, preview, true, 1., [1., 0., 0.12], false, None);
+    let native = fixed(false)?;
+    let reduced = fixed(true)?;
+    crate::test_linear::assert_linear_eq(
+        native.linear_rgba.as_ref().unwrap(),
+        reduced.linear_rgba.as_ref().unwrap(),
+    );
     Ok(())
 }

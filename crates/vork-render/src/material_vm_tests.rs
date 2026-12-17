@@ -149,14 +149,14 @@ fn material_vm_step_limit_and_termination_contract() -> Result<()> {
         enc_w0(OP_RET, 0, 0), 0,
     ]);
 
-    // Program table at vm_table_base = 1 with 6 slots (5 words each -> words 1..31):
+    // Program table at vm_table_base = 1 with 7 slots (5 words each -> words 1..36):
     //   slot 1: data-dependent loop with VM_FLAG_LOBES
     //   slot 2: empty (code_len = 0 -> VM_STATUS_NO_PROGRAM)
     //   slot 3: missing OP_RET (falls off code_len -> VM_STATUS_MALFORMED)
     //   slot 4: truncated 1-word program (code_len = 1 -> VM_STATUS_MALFORMED)
     //   slot 5: truncated 3-word op (OP_FMA_F without w2 -> VM_STATUS_MALFORMED)
     //   slot 6: unknown opcode 250 (-> VM_STATUS_MALFORMED)
-    let mut mwords = vec![0u32; 1 + 6 * 5];
+    let mut mwords = vec![0u32; 1 + 7 * 5];
     let mut install_slot = |slot: usize, code: &[u32], blend_pool_base: u32, flags: u32| {
         let code_base = mwords.len() as u32;
         mwords.extend_from_slice(code);
@@ -173,6 +173,22 @@ fn material_vm_step_limit_and_termination_contract() -> Result<()> {
     install_slot(4, &[0u32], 64, VM_FLAG_LOBES);
     install_slot(5, &[enc_w0(OP_FMA_F, 1, 7), enc_w1(0, 0)], 64, VM_FLAG_LOBES);
     install_slot(6, &[enc_w0(250, 0, 0), 0u32], 64, VM_FLAG_LOBES);
+
+    // A + (B + C) emits B, C, then A. Replay indices follow storage order.
+    let mix = BLEND_SUM_MODE_LERP | BLEND_SUM_FREE_A | BLEND_SUM_FREE_B;
+    install_slot(7, &[
+        enc_w0(OP_LOAD_IMM, 1, 24), 2f32.to_bits(),
+        enc_w0(OP_LOAD_IMM, 1, 28), 3f32.to_bits(),
+        enc_w0(OP_LOAD_IMM, 1, 32), 1f32.to_bits(),
+        enc_w0(OP_LOAD_IMM, 1, 36), 0.25f32.to_bits(),
+        enc_w0(OP_BLEND_LEAF, 4, 40), enc_w1(24, 0xffff),
+        enc_w0(OP_BLEND_LEAF, 4, 48), enc_w1(28, 0xffff),
+        enc_w0(OP_BLEND_SUM, mix, 56), enc_w1(40, 48), 36,
+        enc_w0(OP_BLEND_LEAF, 4, 40), enc_w1(32, 0xffff),
+        enc_w0(OP_BLEND_SUM, mix, 48), enc_w1(40, 56), 36,
+        enc_w0(OP_BLEND_FINISH, 4, 7), enc_w1(48, 11), 12 | (0xffff << 16),
+        enc_w0(OP_RET, 0, 0), 0,
+    ], 64, VM_FLAG_LOBES);
 
     let boundary_shader = r#"
 import vork_constants;
@@ -200,7 +216,7 @@ void run_cases(uint3 id : SV_DispatchThreadID) {
     float2 lobes;
     float2 picked;
     uint flags;
-    uint status = vm_eval_surface_status<1, 1>(c.table_base, c.slot, a, 0u, 0xffffffffu, 0.75, res, lobes, picked, flags);
+    uint status = vm_eval_surface_status<1, 1>(c.table_base, c.slot, a, 0u, c.slot == 7u ? c.trips : 0xffffffffu, 0.75, res, lobes, picked, flags);
     if (c.report != 0u) {
         vm_report_failure(status);
     }
@@ -324,6 +340,17 @@ void run_cases(uint3 id : SV_DispatchThreadID) {
         Ok((all[..split].to_vec(), all[split..].to_vec()))
     };
 
+    let (replay, errors) = run_cases(&[[1, 7, 0, 0, 1], [1, 7, 1, 0, 1], [1, 7, 2, 0, 1], [1, 7, u32::MAX, 0, 1]])?;
+    assert_eq!(errors, crate::materials::SHADER_DIAGNOSTICS_INIT);
+    for (row, (leaf, weight)) in replay.chunks_exact(10).zip([(2., 0.1875), (3., 0.0625), (1., 0.75)]) {
+        assert_eq!(row[0], VM_STATUS_OK);
+        assert_eq!(f32::from_bits(row[2]), leaf);
+        assert_eq!(f32::from_bits(row[6]), weight);
+    }
+    let selected = f32::from_bits(replay[35]) as usize;
+    assert!(selected < 3);
+    assert_eq!(replay[32], replay[selected * 10 + 2]);
+
     // Pass 1: native-fallback caller (report=0 on exhausted/malformed, report=1 on OK/NO_PROGRAM).
     let pass1_cases = [
         [1, 1, 10, 0, 1],       // 0: well below limit (report=1 must NOT touch shader_errors)
@@ -410,7 +437,7 @@ Closure surface(ShadingContext ctx, Inputs inputs) {
         acc += 1.0;
     }
     Closure out_c = {};
-    out_c.base_color = float3(0.75, acc, 0.25);
+    out_c.base_color = float3(sign(-ctx.TEXCOORD_0.x), acc, sign(ctx.TEXCOORD_0.x));
     return out_c;
 }
 "#;
@@ -462,11 +489,15 @@ void run_slang_vm(uint3 id : SV_DispatchThreadID) {{
     float2 picked;
     uint flags;
     uint status = vm_eval_surface_status<{c_vecs}, {k_vecs}>(1u, 1u, a, 0u, 0xffffffffu, 0.5, res, lobes, picked, flags);
-    uint o = idx * 4u;
+    uint o = idx * 6u;
     out_buf[o + 0u] = status;
+    // Return the native float signs alongside the interpreted base color.
+    float x = float(trips[idx]);
     out_buf[o + 1u] = asuint(res[{bc_vec}][{bc_r}]);
     out_buf[o + 2u] = asuint(res[{bc_vec}][{bc_g}]);
     out_buf[o + 3u] = asuint(res[{bc_vec}][{bc_b}]);
+    out_buf[o + 4u] = asuint(float(sign(-x)));
+    out_buf[o + 5u] = asuint(float(sign(x)));
 }}
 "#,
         c_vecs = c_vecs,
@@ -502,11 +533,11 @@ void run_slang_vm(uint3 id : SV_DispatchThreadID) {{
     r.errors.check()?;
 
     // Run on both sides of VM_STEP_LIMIT: 10 iterations (well inside) and 50,000 iterations (exceeds 131072 steps).
-    let trips: [u32; 2] = [10, 50_000];
+    let trips = [10u32, 0, 50_000];
     let mwords_buf_b = crate::init(d, "slang_mwords", bytemuck::cast_slice(&slang_mwords), wgpu::BufferUsages::STORAGE);
     let errors_buf_b = crate::init(d, "slang_errors", bytemuck::cast_slice(&crate::materials::SHADER_DIAGNOSTICS_INIT), wgpu::BufferUsages::STORAGE);
     let trips_buf = crate::init(d, "trips", bytemuck::cast_slice(&trips), wgpu::BufferUsages::STORAGE);
-    let out_bytes_b = (trips.len() * 4 * 4) as u64;
+    let out_bytes_b = (trips.len() * 6 * 4) as u64;
     let out_buf_b = d.create_buffer(&wgpu::BufferDescriptor {
         label: None,
         size: out_bytes_b,
@@ -547,15 +578,16 @@ void run_slang_vm(uint3 id : SV_DispatchThreadID) {{
     let words_b: Vec<u32> = bytemuck::cast_slice(&readback_b.get_mapped_range(..)).to_vec();
     readback_b.unmap();
 
-    assert_eq!(words_b[0], VM_STATUS_OK);
-    assert!((f32::from_bits(words_b[1]) - 0.75).abs() < 1e-5);
-    assert!((f32::from_bits(words_b[2]) - 10.0).abs() < 1e-5);
-    assert!((f32::from_bits(words_b[3]) - 0.25).abs() < 1e-5);
-
-    assert_eq!(words_b[4], VM_STATUS_STEP_LIMIT);
-    assert_eq!(words_b[5], 0);
-    assert_eq!(words_b[6], 0);
-    assert_eq!(words_b[7], 0);
+    for (result, trips) in words_b.chunks_exact(6).zip(trips) {
+        if trips == 50_000 {
+            assert_eq!(&result[..4], &[VM_STATUS_STEP_LIMIT, 0, 0, 0]);
+        } else {
+            assert_eq!(result[0], VM_STATUS_OK);
+            assert_eq!(result[1], result[4], "sign(-{trips}) differs from native");
+            assert_eq!(f32::from_bits(result[2]), trips as f32);
+            assert_eq!(result[3], result[5], "sign({trips}) differs from native");
+        }
+    }
     Ok(())
 }
 

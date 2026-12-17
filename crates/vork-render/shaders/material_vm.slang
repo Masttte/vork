@@ -11,6 +11,7 @@
 //   [4] flags      (bit 0 = lobes/Blend, bit 1 = hair)
 import vork_constants;
 import frame;
+import vork_coordinates;
 import loop_bound;
 import material;
 import vork_procedurals;
@@ -173,12 +174,7 @@ VorkVoronoiRaw vm_tex_voronoi(float4 p, float scale, int dimensions, float rando
 
 float3 vm_coord_xform(uint kind, uint obj, float3 v) {
     switch (kind) {
-        case 0u: { // object_to_generated
-            let bounds = objects[obj].reserved;
-            let minimum = float3(asfloat(material_words[bounds]), asfloat(material_words[bounds + 1u]), asfloat(material_words[bounds + 2u]));
-            let extent = float3(asfloat(material_words[bounds + 3u]), asfloat(material_words[bounds + 4u]), asfloat(material_words[bounds + 5u]));
-            return (v - minimum) / select(extent != float3(0.), extent, float3(1.));
-        }
+        case 0u: return generated_coordinate(objects[obj].reserved, v, material_words);
         case 1u: return mul(float4(v, 1.), transpose(object_normal(obj))).xyz; // world_to_object
         case 2u: return mul(float4(v, 0.), transpose(object_normal(obj))).xyz; // world_vector_to_object
         case 3u: return normalize(mul(float4(v, 0.), object_model(obj)).xyz); // object_direction_to_world
@@ -373,7 +369,7 @@ public uint vm_eval_surface_status<let C : int, let K : int>(
             case VM_OP_EXP2_F: for (uint i = 0u; i < aux; ++i) mem[dst + i] = asuint(exp2(asfloat(mem[ra + i]))); break;
             case VM_OP_LOG_F: for (uint i = 0u; i < aux; ++i) mem[dst + i] = asuint(log(asfloat(mem[ra + i]))); break;
             case VM_OP_LOG2_F: for (uint i = 0u; i < aux; ++i) mem[dst + i] = asuint(log2(asfloat(mem[ra + i]))); break;
-            case VM_OP_SIGN_F: for (uint i = 0u; i < aux; ++i) mem[dst + i] = asuint(sign(asfloat(mem[ra + i]))); break;
+            case VM_OP_SIGN_F: for (uint i = 0u; i < aux; ++i) mem[dst + i] = asuint(float(sign(asfloat(mem[ra + i])))); break;
             case VM_OP_SATURATE_F: for (uint i = 0u; i < aux; ++i) mem[dst + i] = asuint(saturate(asfloat(mem[ra + i]))); break;
             case VM_OP_ATAN2_F: for (uint i = 0u; i < aux; ++i) mem[dst + i] = asuint(atan2(asfloat(mem[ra + i]), asfloat(mem[rb + i]))); break;
             case VM_OP_STEP_F: for (uint i = 0u; i < aux; ++i) mem[dst + i] = asuint(step(asfloat(mem[ra + i]), asfloat(mem[rb + i]))); break;
@@ -586,6 +582,7 @@ public uint vm_eval_surface_status<let C : int, let K : int>(
                 uint a_slot = mem[ra + 7u];
 
                 uint b_count = mem[rb];
+                uint b_first = mem[rb + 1u];
                 float b_energy = asfloat(mem[rb + 2u]);
                 float b_transp = asfloat(mem[rb + 3u]);
                 uint b_picked = mem[rb + 4u];
@@ -597,6 +594,7 @@ public uint vm_eval_surface_status<let C : int, let K : int>(
                 float eb = b_energy * wb;
                 float total = ea + eb;
                 bool random_pick = blend_lobe == 0xffffffffu;
+                bool swapped_order = a_first > b_first;
                 bool left;
                 if (random_pick) {
                     left = eb <= 0. || (ea > 0. && blend_u * total < ea);
@@ -612,13 +610,15 @@ public uint vm_eval_surface_status<let C : int, let K : int>(
                         blend_u = clamp(blend_u, 0., 0.99999994);
                     }
                 } else {
-                    left = blend_lobe < a_first + a_count;
+                    left = blend_lobe >= a_first && blend_lobe < a_first + a_count;
                 }
                 mem[dst] = a_count + b_count;
-                mem[dst + 1u] = a_first;
+                mem[dst + 1u] = swapped_order ? b_first : a_first;
                 mem[dst + 2u] = asuint(total);
                 mem[dst + 3u] = asuint(a_transp * wa + b_transp * wb);
-                mem[dst + 4u] = left ? a_picked : (a_count + b_picked);
+                mem[dst + 4u] = swapped_order
+                    ? (left ? (b_count + a_picked) : b_picked)
+                    : (left ? a_picked : (a_count + b_picked));
                 mem[dst + 5u] = asuint(left ? (a_penergy * wa) : (b_penergy * wb));
                 mem[dst + 6u] = (ea > 0. && eb > 0.) ? 0u : (left ? a_only : b_only);
                 mem[dst + 7u] = left ? a_slot : b_slot;

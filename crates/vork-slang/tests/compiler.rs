@@ -2,15 +2,12 @@ use std::{collections::BTreeMap, fs, path::Path};
 use vork_slang::{Abi, Compiler, Field, Type};
 
 fn abi() -> Abi {
-    Abi { aov_count: 3,
-        context: Abi::spec_context(),
-        closure: vec![
+    Abi::new(3, Abi::spec_context(), vec![
             Field::new("base_color", Type::Vector(3), Some("float3(0.8)")),
             Field::new("specular_roughness", Type::Float, Some("0.3")),
             Field::new("coat_ior", Type::Float, Some("1.6")),
             Field::new("geometry_thin_walled", Type::Bool, None),
-        ],
-    }
+        ])
 }
 
 #[test]
@@ -431,8 +428,10 @@ Closure surface(ShadingContext ctx, Inputs inputs) {
     return result;
 }
 "#;
-    let mut abi=abi();
-    abi.closure.push(Field::new("geometry_normal",Type::Vector(3),None));
+    let base = abi();
+    let mut closure = base.closure.clone();
+    closure.push(Field::new("geometry_normal",Type::Vector(3),None));
+    let abi = Abi::new(base.aov_count, base.context.clone(), closure);
     Compiler::discover().compile_surface(&abi,source,Path::new("texture-coordinate.slang"),"coordinates").unwrap();
 }
 
@@ -529,8 +528,10 @@ fn bundled_hair_accepts_every_documented_socket() {
 #[test]
 #[ignore = "requires pinned Slang toolchain"]
 fn scene_coordinate_queries_retain_runtime_material_effects() {
-    let mut abi = abi();
-    abi.closure.push(Field::new("transmission_weight", Type::Float, Some("0.")));
+    let base = abi();
+    let mut closure = base.closure.clone();
+    closure.push(Field::new("transmission_weight", Type::Float, Some("0.")));
+    let abi = Abi::new(base.aov_count, base.context.clone(), closure);
     let source = r#"
 import vork;
 struct Inputs {};
@@ -634,7 +635,7 @@ fn displacement_rejects_scene_queries_and_surface_evaluation()->anyhow::Result<(
 #[test]
 #[ignore = "requires pinned Slang toolchain"]
 fn implicit_closure_defaults_match_effect_analysis() {
-    let abi=Abi { aov_count: 3,context:Abi::spec_context(),closure:vork_slang::openpbr_fields()};
+    let abi=Abi::openpbr(3);
     let program=Compiler::discover().compile_surface(
         &abi,
         "struct Inputs {}; Closure surface(ShadingContext ctx, Inputs inputs) { Closure result; return result; }",
@@ -689,7 +690,7 @@ Closure surface(ShadingContext ctx,Inputs inputs) {
     let empty=Transparent_BSDF(float3(1.));
     return Diffuse_BSDF(float3(value+empty.geometry_opacity),0.,ctx.NORMAL);
 }"#;
-    let abi=Abi { aov_count: 3,context:Abi::spec_context(),closure:vork_slang::openpbr_fields()};
+    let abi=Abi::openpbr(3);
     Compiler::discover().compile_surface(&abi,source,Path::new("blender-nodes.slang"),"blendernodes").unwrap();
     let glass=Compiler::discover().compile_surface(&abi,
         "import vork;import blender.nodes;struct Inputs {};Closure surface(ShadingContext ctx,Inputs i) {return Glass_BSDF(float3(.8),.2,1.45,ctx.NORMAL,500.,1.33);}",
@@ -707,7 +708,7 @@ Closure surface(ShadingContext ctx,Inputs inputs) {
 #[test]
 #[ignore = "requires pinned Slang toolchain"]
 fn outlined_surface_preserves_material_effects() {
-    let abi=Abi { aov_count: 3,context:Abi::spec_context(),closure:vork_slang::openpbr_fields()};
+    let abi=Abi::openpbr(3);
     let compiler=Compiler::discover();
     for body in [
         "Closure surface(ShadingContext ctx,Inputs i) {Closure c={};c.base_color=float3(i.value);return c;}",
@@ -725,7 +726,7 @@ fn outlined_surface_preserves_material_effects() {
 #[test]
 #[ignore = "requires pinned Slang toolchain"]
 fn proven_blends_above_64_lobes_compile_with_scene_sized_storage() {
-    let abi=Abi {aov_count:0,context:Abi::spec_context(),closure:vork_slang::openpbr_fields()};
+    let abi=Abi::openpbr(0);
     let mut source=String::from("import vork;struct Inputs {};Blend surface(ShadingContext ctx,Inputs i){Closure c={};Blend result=blend(c);\n");
     for _ in 1..65 {source.push_str("result=add(result,c);\n");}
     source.push_str("return result;}");
@@ -763,12 +764,15 @@ fn hair_dropped_stages_survive_compiler_cache_serialization() {
     assert_eq!(program.dropped_stages, ["lit", "displace"]);
     let cached: vork_slang::Program = serde_json::from_slice(&serde_json::to_vec(&program).unwrap()).unwrap();
     assert_eq!(cached.dropped_stages, program.dropped_stages);
+    for surface in [&program, &cached] {
+        assert!(!surface.effect_probe_shared().unwrap().capabilities(&[]).lit);
+    }
 }
 
 #[test]
 #[ignore = "requires pinned Slang toolchain"]
 fn geometric_queries_remain_unknown_to_effect_analysis() {
-    let abi = Abi { aov_count: 0, context: Abi::spec_context(), closure: vork_slang::openpbr_fields() };
+    let abi = Abi::openpbr(0);
     let compiler = Compiler::discover();
     for (index, field) in ["h.hit", "h.distance > 0.", "h.position.x > 0.", "h.geometric_normal.x > 0.", "h.shading_normal.x > 0.", "h.object_id == 0u", "h.instance_index == 0u", "h.primitive_id == 0u", "h.barycentrics.x > 0.", "h.uv.x > 0.", "h.front_facing"].iter().enumerate() {
         let source = format!("import vork; struct Inputs {{}}; Closure surface(ShadingContext ctx, Inputs inputs) {{ let h=trace(float3(0.),float3(0.,1.,0.),0.,1.); Closure c={{}}; c.transmission_weight=({field}) ? 1. : 0.;c.geometry_opacity=({field}) ? .5 : 1.; return c; }}");
@@ -980,7 +984,7 @@ fn bloom_compositor_compiles() -> anyhow::Result<()> {
 #[ignore = "requires pinned Slang toolchain"]
 fn blender_math_uses_rna_fract_and_refuses_fraction() {
     let compiler=Compiler::discover();
-    let abi=Abi {aov_count:0,context:Abi::spec_context(),closure:vork_slang::openpbr_fields()};
+    let abi=Abi::openpbr(0);
     let source="import blender.nodes; struct Inputs {}; Closure surface(ShadingContext ctx, Inputs i) { return unlit(float3(Math(MathOperation.FRACT,1.25,0.,0.,false))); }";
     compiler.compile_surface(&abi,source,Path::new("fract.slang"),"fract").unwrap();
     let error=compiler.prepare_program(&abi,&source.replace("FRACT,","FRACTION,"),Path::new("fraction.slang"));
@@ -994,7 +998,7 @@ fn blender_math_uses_rna_fract_and_refuses_fraction() {
 #[ignore = "requires pinned Slang toolchain"]
 fn missing_enum_members_name_actual_supported_values() {
     let compiler = Compiler::discover();
-    let abi = Abi { aov_count: 0, context: Abi::spec_context(), closure: vork_slang::openpbr_fields() };
+    let abi = Abi::openpbr(0);
     let source = "enum Finish { Matte, Glossy }; struct Inputs {}; Closure surface(ShadingContext c, Inputs i) { return unlit(float3(int(Finish.Gloss))); }";
     let error = match compiler.prepare_program(&abi, source, Path::new("finish.slang")) {
         Ok(_) => panic!("unknown enum member accepted"),
@@ -1010,8 +1014,10 @@ fn missing_enum_members_name_actual_supported_values() {
 #[test]
 #[ignore = "requires pinned Slang toolchain"]
 fn object_vectors_and_normals_retain_runtime_material_effects() {
-    let mut abi = abi();
-    abi.closure.push(Field::new("transmission_weight", Type::Float, Some("0.")));
+    let base = abi();
+    let mut closure = base.closure.clone();
+    closure.push(Field::new("transmission_weight", Type::Float, Some("0.")));
+    let abi = Abi::new(base.aov_count, base.context.clone(), closure);
     for helper in ["object_direction_to_world", "object_normal_to_world"] {
         let source = format!("import vork; struct Inputs {{}}; Closure surface(ShadingContext ctx, Inputs i) {{ Closure c={{}}; c.transmission_weight={helper}(ctx,float3(0.,1.,0.)).x; return c; }}");
         let program = Compiler::discover().compile_surface(&abi,&source,Path::new("object-vector.slang"),"vectorEffects").unwrap();
@@ -1032,6 +1038,10 @@ fn medium_work_admits_std_procedurals() {
         ("NoiseOptions o = NoiseOptions(); o.detail = i.detail; o.distortion = 1.; o.type = NoiseType.Ridged_Multifractal; o.dimensions = 4; o.w = p.z; o.offset = 1.;", "noise(p, o)"),
         ("NoiseOptions o = NoiseOptions(); o.detail = i.detail; o.type = NoiseType.Hetero_Terrain;", "noise(p, o)"),
         ("NoiseOptions o = NoiseOptions(); o.detail = i.detail;", "noise_color(p, o).x"),
+        // A distorted 4D color noise feeding a 4D Voronoi needs only one
+        // octave of each when the installed detail is integral zero.
+        ("NoiseOptions n; n.dimensions = 4; n.distortion = 4.; n.detail = i.zero; VoronoiOptions v; v.dimensions = 4; v.detail = i.zero;",
+         "voronoi(noise_color(p, n), v).distance"),
         ("", "voronoi(p).distance"),
         // The smooth 2D neighborhood covers this mode within the medium work budget.
         ("VoronoiOptions o = VoronoiOptions(); o.feature = VoronoiFeature.Smooth_F1; o.dimensions = 2; o.detail = i.detail;", "voronoi(p, o).distance"),
@@ -1046,7 +1056,7 @@ fn medium_work_admits_std_procedurals() {
     for (index, (setup, expr)) in cases.into_iter().enumerate() {
         let source = format!(
             "import std.procedurals;
-             struct Inputs {{ float detail=2.5; int dimensions=3; int depth=10; }};
+             struct Inputs {{ float detail=2.5; int dimensions=3; int depth=10; float zero=0.; }};
              MediumCoefficients medium(MediumContext ctx, Inputs i) {{
                  float3 p=ctx.position;
                  {setup}
@@ -1074,7 +1084,7 @@ fn medium_work_admits_std_procedurals() {
 #[test]
 #[ignore = "requires pinned Slang toolchain"]
 fn lit_direction_gate_follows_reachable_field_reads() {
-    let abi = Abi { aov_count: 0, context: Abi::spec_context(), closure: vork_slang::openpbr_fields() };
+    let abi = Abi::openpbr(0);
     let compiler = Compiler::discover();
     for (expression, expected) in [
         ("rgb(lighting)", false),
@@ -1103,7 +1113,7 @@ fn stock_ocean_water_proves_no_subsurface() {
     // (sea_surface and sea_horizon). Open sheets must not request solid
     // random-walk subsurface transport, which otherwise walks indefinitely and
     // triggers subsurface_walk_cap warnings.
-    let abi = Abi { aov_count: 0, context: Abi::spec_context(), closure: vork_slang::openpbr_fields() };
+    let abi = Abi::openpbr(0);
     let source = include_str!("../../../libraries/geo/ocean/water.slang");
     let program = Compiler::discover()
         .compile_surface(&abi, source, Path::new("libraries/geo/ocean/water.slang"), "geooceanwater")

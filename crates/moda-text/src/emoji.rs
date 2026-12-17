@@ -576,22 +576,6 @@ mod tests {
     }
 
     #[test]
-    fn flag_table_mirrors_are_identical() {
-        // moda-scene (assess gate) carries its own generated copy of the
-        // valid-flag-pair table (it must stay dependency-light). Both are
-        // emitted by `gen-flag-tables` — pin them byte-identical so a partial
-        // regen can't make segmentation and assessment disagree.
-        assert_eq!(
-            crate::flags::VALID_FLAG_PAIRS,
-            moda_scene::flags::VALID_FLAG_PAIRS
-        );
-        assert_eq!(
-            crate::flags::VALID_TAG_SEQUENCES,
-            moda_scene::flags::VALID_TAG_SEQUENCES
-        );
-    }
-
-    #[test]
     fn symbol_codepoints_split_on_extended_pictographic() {
         // All four are pictographs. Only the sparkles default to emoji presentation.
         assert_eq!(

@@ -374,7 +374,7 @@ pub(crate) fn views_for_camera(scene: &v2::Scene, nodes: &[EvalNode], animation:
     let fallback=start.as_deref().or(default);
     let primary:Vec<_>=animation.camera_names().chain(fallback).collect();
     let mut views:BTreeMap<String,Vec<[u32;2]>>=BTreeMap::new();
-    for name in &primary {views.entry((*name).into()).or_default().push(scene.render.resolution);}
+    for name in &primary {views.entry((*name).into()).or_default().push(scene.render.camera_film());}
     for image in image_order.iter().filter_map(|name|scene.images[name].render.as_ref()) {
         let names=image.camera.as_deref().or(fallback).into_iter().collect::<Vec<_>>();
         for name in names {views.entry(name.into()).or_default().push(image.resolution);}
@@ -400,7 +400,7 @@ pub(crate) fn retain_stock_views(r: &Renderer, scene: &v2::Scene, views: &mut BT
     let abi = programs::abi();
     let (program, _) = compile_camera(r, &abi, vork_slang::module_source("std/camera").unwrap(), Path::new("std/camera.slang"))?;
     let animated = materials::animated_inputs(scene)?;
-    let aspect = render.resolution[0] as f32 / render.resolution[1] as f32;
+    let aspect = render.camera_aspect();
     let mut eligible = Vec::new();
     for (name, material, binding) in candidates {
         if material.is_some_and(|m| animated.contains_key(m)) { continue; }
@@ -412,7 +412,7 @@ pub(crate) fn retain_stock_views(r: &Renderer, scene: &v2::Scene, views: &mut BT
         }
     }
     if eligible.contains(&selected) {
-        for name in eligible { views.entry(name.clone()).or_insert_with(|| vec![render.resolution]); }
+        for name in eligible { views.entry(name.clone()).or_insert_with(|| vec![render.camera_film()]); }
     }
     Ok(())
 }
@@ -448,6 +448,53 @@ fn collect_cameras(scene: &v2::Scene) -> Vec<(usize, &v2::Node, Placement)> {
     let mut next = 0;
     visit(&scene.nodes, "", "", &mut next, &scene.origins, &mut cameras);
     cameras
+}
+
+/// Inspect the moving shot before selecting its device. A session view always uses std/camera.
+pub(crate) fn budget_ray_camera(scene: &std::sync::Arc<v2::Scene>, base: &Path, time: &vork_time::Request,
+    opened: &crate::footage::Opened, suppress_cuts: bool) -> Result<Option<String>> {
+    fn matches_camera(node: &v2::Node, selected: Option<&str>) -> bool {
+        matches!(node.kind, NodeKind::Camera { .. }) && selected.is_none_or(|name| name == node.name)
+    }
+    fn selected_camera<'a>(nodes: &'a [v2::Node], selected: Option<&str>) -> Option<&'a v2::Node> {
+        nodes.iter().find_map(|node| {
+            if matches_camera(node, selected) {
+                Some(node)
+            } else {
+                selected_camera(&node.children, selected)
+            }
+        })
+    }
+    let selected = if !suppress_cuts && crate::shot::has_camera_cuts(scene) {
+        animation::Plan::compile_in(scene, base, None, opened)?.start_camera(&scene.render, time)
+    } else { scene.render.camera.clone() };
+    let Some(node) = selected_camera(&scene.nodes, selected.as_deref()) else { return Ok(None) };
+    let NodeKind::Camera { material: Some(name), focus_object } = &node.kind else { return Ok(None) };
+    let material = &scene.materials[name];
+    if material.program == "std/camera" { return Ok(None); }
+    let abi = programs::abi();
+    let (source, origin, _) = programs::resolve_program_source(scene, base, &material.program, "camera")?;
+    let key = programs::stage_key(b"camera-optics-v4", &[], &abi, &source, &origin)?;
+    let program = programs::cached_proof(&disk_cache::Store::host_paths(), key,
+        &vork_slang::Compiler::discover(), &abi, &source, &origin,
+        |compiler| compiler.compile_camera(&abi, &source, &origin, &key.to_hex()[..12]))?;
+    let [width, height] = scene.render.camera_film();
+    if program.calibration_entry.is_none() { return Ok(Some(node.name.clone())); }
+    let mut words = camera_words(&program, Some(material))?;
+    if let Some(animation) = programs::InputAnimation::new_in(scene, base, name, &program.inputs, &mut words, opened)? {
+        animation.words_request(time, time.numeric()?, &mut words)?;
+    }
+    let focus = if let Some(target) = focus_object {
+        let cpu = crate::ask::evaluation::CpuScene::new(scene.clone(), base, opened.clone(), None)?;
+        let index = cpu.nodes.iter().position(|n| matches_camera(&n.node, selected.as_deref()))
+            .context("selected focus camera is absent from the sampled world")?;
+        let pose = cpu.sample_offset(time, 0.)?;
+        crate::targets::focus_distance(pose.worlds[index], pose.worlds[cpu.node(target)?])
+    } else {
+        -1.
+    };
+    let certificate = program.calibration(&abi, &words, width as f32 / height as f32, focus, time.numeric()?)?;
+    Ok(certificate.map_or(Ok(None), validate_certificate)?.is_none().then(|| node.name.clone()))
 }
 
 fn compile_camera(r: &Renderer, abi: &vork_slang::Abi, source: &str, origin: &Path)
@@ -568,7 +615,7 @@ fn samples_raster_range(scene: &InstalledScene) -> bool {
 pub(crate) fn view_resolutions<'a>(scene: &'a v2::Scene, render: &v2::Render, image_order: &'a [String],
     camera: &'a str, active: bool, fallback: bool) -> impl Iterator<Item = [u32; 2]> + 'a
 {
-    active.then_some(render.resolution).into_iter().chain(image_order.iter()
+    active.then_some(render.camera_film()).into_iter().chain(image_order.iter()
         .filter_map(|name| scene.images[name].render.as_ref())
         .filter(move |image| image.camera.as_deref().map_or(fallback, |name| name == camera))
         .map(|image| image.resolution))
@@ -604,7 +651,10 @@ pub(crate) fn admit_raster_range(settings: &v2::Settings, state: &State, certifi
 /// ray starts at the film point pushed clip_start forward. Film coordinates
 /// reach the screen edge plus the path film filter's resolved support.
 /// Propagated rays start at the lens or film point itself, inside the same ball.
-fn origin_radius(c: &[[f32;4];4], resolution: [u32;2], film_radius: f32) -> f32 {
+fn origin_radius(c: &[[f32;4];4], film: [u32;2], render: &v2::Render, film_radius: f32) -> f32 {
+    // Filter offsets are measured in grid pixels. For a nested view
+    // sharing the primary film, the smaller grid bounds both.
+    let resolution = if render.preview_film == Some(film) { render.resolution } else { film };
     let [screen, clip, aperture, _] = c;
     let film = |axis: usize| (1. + 2. * film_radius / resolution[axis] as f32 + screen[2 + axis].abs()) / screen[axis];
     let film = film(0).hypot(film(1));
@@ -618,7 +668,7 @@ fn origin_radius(c: &[[f32;4];4], resolution: [u32;2], film_radius: f32) -> f32 
 /// position is at rest, and an open aperture does not focus on an object (the
 /// aim then scales with a distance evaluated each frame). `resolutions` are
 /// all view sizes: every camera is bounded at each.
-pub(crate) fn origin_balls(instances: &[Instance], nodes: &[EvalNode], animated: &BTreeMap<String,BTreeSet<String>>, resolutions: &[[u32;2]], film_radius: Option<f32>, at_rest: impl Fn(usize)->bool) -> Result<Option<Vec<(Vec3,f32)>>> {
+pub(crate) fn origin_balls(instances: &[Instance], nodes: &[EvalNode], animated: &BTreeMap<String,BTreeSet<String>>, resolutions: &[[u32;2]], render: &v2::Render, film_radius: Option<f32>, at_rest: impl Fn(usize)->bool) -> Result<Option<Vec<(Vec3,f32)>>> {
     let Some(film_radius) = film_radius else { return Ok(None); };
     if instances.is_empty() || resolutions.is_empty() {return Ok(None);}
     let mut balls=Vec::new();
@@ -631,7 +681,7 @@ pub(crate) fn origin_balls(instances: &[Instance], nodes: &[EvalNode], animated:
         for &[w,h] in resolutions {
             let Some(c)=state.calibration(w as f32/h as f32)? else {return Ok(None);};
             if c[2][0]>0. && focus_object {return Ok(None);}
-            radius=radius.max(origin_radius(&c,[w,h],film_radius));
+            radius=radius.max(origin_radius(&c,[w,h],render,film_radius));
         }
         // The view frame is orthonormal about the node's world position
         // (values::node_view), so camera-axis units are world units.
@@ -950,6 +1000,53 @@ mod tests {
         assert_eq!(changed[0],[2.,4.,3.,0.]);assert_eq!(changed[2][1],20.);
         assert_eq!(state.evaluated.0.lock().unwrap().aspects.len(),1);
         assert_eq!(original.calibration(1.)?,Some(first));
+        Ok(())
+    }
+
+    #[test]
+    fn budget_camera_follows_the_selected_lens() -> Result<()> {
+        let source = "struct Inputs {}; CameraRay camera(CameraContext c, Inputs i){CameraRay r;r.origin=c.origin;r.direction=c.forward;r.t_min=.1;r.t_max=1000.;return r;}";
+        let scene = v2::from_test_value(json!({"version":2,"render":{"resolution":[8,8]},
+            "programs":{"ray":{"source":source}},"materials":{"ray":{"program":"ray"}},
+            "nodes":[{"type":"camera","name":"stock"},{"type":"node","name":"rig","children":[{"type":"camera","name":"custom","material":"ray"}]}],
+            "animation":[{"tracks":[{"path":["render","camera"],"keys":[[0,"stock"],[1,"custom"]]}]}]}))?;
+        let base = Path::new(".");
+        let scene = std::sync::Arc::new(scene);
+        let opened = Default::default();
+        assert_eq!(budget_ray_camera(&scene, base, &0.0.into(), &opened, false)?, None);
+        assert_eq!(budget_ray_camera(&scene, base, &1.0.into(), &opened, false)?.as_deref(), Some("custom"));
+        assert_eq!(budget_ray_camera(&scene, base, &1.0.into(), &opened, true)?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn budget_camera_samples_focus_in_world_space() -> Result<()> {
+        let source = r#"
+            struct Inputs {};
+            CameraRay camera(CameraContext c, Inputs i) {
+                float2 film = c.uv * float2(2., -2.) + float2(-1., 1.);
+                CameraRay r;
+                r.origin = c.origin;
+                r.direction = normalize(c.forward + film.x * c.right + film.y * c.up);
+                r.t_min = .1;
+                r.t_max = 1000.;
+                return r;
+            }
+            CameraCalibration camera_calibration(float aspect, float focus, float time, Inputs i) {
+                CameraCalibration c = (CameraCalibration)0;
+                c.screen = float4(1., 1., 0., 0.);
+                c.clip = float4(.1, 1000., 0., focus > 10. ? 1. : 0.);
+                return c;
+            }"#;
+        let scene = v2::from_test_value(json!({"version":2,"render":{"resolution":[16,8]},
+            "programs":{"lens":{"source":source}},"materials":{"lens":{"program":"lens"}},
+            "nodes":[{"type":"camera","name":"cam","material":"lens","focus_object":"subject"},
+                {"type":"node","name":"rig","children":[{"type":"node","name":"subject","translation":[0,0,-2]}]}],
+            "animation":[{"tracks":[{"path":["nodes","rig","translation"],"keys":[[0,[0,0,0]],[1,[0,0,-20]]]}]}]}))?;
+        let scene = std::sync::Arc::new(scene);
+        let opened = Default::default();
+        assert_eq!(budget_ray_camera(&scene, Path::new("."), &0.0.into(), &opened, false)?.as_deref(), Some("cam"));
+        assert_eq!(budget_ray_camera(&scene, Path::new("."), &1.0.into(), &opened, false)?, None);
         Ok(())
     }
 
@@ -1492,7 +1589,11 @@ mod origin_tests {
         let origin = Vec3::new(3.5, 3.5, -0.01);
         assert!(origin.cmpge(lo).all() && origin.cmple(hi).all());
         for (support, exterior) in [(1.5, true), (4., false)] {
-            let radius = origin_radius(&calibration, [2, 2], support);
+            let mut render = super::v2::Render { resolution: [2,2], ..Default::default() };
+            let radius = origin_radius(&calibration, [2, 2], &render, support);
+            render.preview_film = Some([8, 8]);
+            let preview = origin_radius(&calibration, [8, 8], &render, support);
+            assert_eq!(camera_exterior(std::slice::from_ref(&solid), Some(&[(Vec3::ZERO, preview)])), exterior);
             assert_eq!(camera_exterior(std::slice::from_ref(&solid), Some(&[(Vec3::ZERO, radius)])), exterior);
         }
     }

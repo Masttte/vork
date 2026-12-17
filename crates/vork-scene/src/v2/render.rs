@@ -82,6 +82,11 @@ pub struct Render {
     pub aovs: Vec<Aov>,
     #[schemars(extend("x-source" = "Blender 5.2.1 RenderSettings.resolution_x/resolution_y", "x-help-path" = "render.resolution", "x-help" = "uvec2"))]
     pub resolution: [u32; 2],
+    /// Requested primary film when a budgeted preview uses a smaller sample grid.
+    #[doc(hidden)]
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub preview_film: Option<[u32; 2]>,
     #[schemars(extend("x-source" = "Blender 5.2.1 RenderSettings.fps", "x-help-path" = "render.fps", "x-help" = "number|rational string; positive output frames/second"))]
     pub fps: crate::Time,
     #[schemars(extend("x-source" = "Blender 5.2.1 (frame range expressed in seconds)", "x-help-path" = "render.duration", "x-help" = "number|rational string; seconds"))]
@@ -114,6 +119,19 @@ pub struct Render {
     pub dither: bool,
 }
 fn is_true(value: &bool) -> bool { *value }
+impl Render {
+    #[doc(hidden)]
+    pub fn camera_film(&self) -> [u32; 2] {
+        self.preview_film.unwrap_or(self.resolution)
+    }
+
+    #[doc(hidden)]
+    pub fn camera_aspect(&self) -> f32 {
+        let [w, h] = self.camera_film();
+        w as f32 / h as f32
+    }
+}
+
 impl Default for Render {
     fn default() -> Self {
         Self {
@@ -121,6 +139,7 @@ impl Default for Render {
             root: None,
             aovs: Vec::new(),
             resolution: constants::RESOLUTION,
+            preview_film: None,
             fps: constants::FPS,
             duration: constants::DURATION_SECONDS.parse().expect("default duration"),
             motion_blur: None,

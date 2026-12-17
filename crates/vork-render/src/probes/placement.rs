@@ -263,7 +263,7 @@ impl Frame {
         let view = Mat4::from_rotation_translation(rotation, origin).inverse();
         let projection = crate::values::camera_projection(
             camera,
-            render.resolution[0] as f32 / render.resolution[1] as f32,
+            render.camera_aspect(),
         );
         let inverse = projection.inverse();
         let corners = std::array::from_fn(|i| {
@@ -300,7 +300,7 @@ impl Frame {
             .max(1) as f32;
         // Computed-only views may have no CPU receiver extent yet. The near
         // clip still supplies scene units and transforms with all other lengths.
-        let fallback=camera.camera.as_ref().and_then(|c|c.calibration(render.resolution[0] as f32/render.resolution[1] as f32).ok().flatten()).map_or(1.,|c|c[1][0]);
+        let fallback=camera.camera.as_ref().and_then(|c|c.calibration(render.camera_aspect()).ok().flatten()).map_or(1.,|c|c[1][0]);
         let scale = bounds.map_or(fallback, |(lo, hi)| (hi - lo).max_element() / cells);
         let scale=if scale.is_finite() && scale>0. {scale}else{fallback};
         Self {

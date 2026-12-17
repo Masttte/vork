@@ -8,7 +8,10 @@ pub struct Monitor {
 }
 fn line(start: Instant) -> String {
     let (s, done, install_stage) = progress::snapshot_with_install_stage();
-    let mut line = format!("[{:.0}s] {}", start.elapsed().as_secs_f64(), s.phase);
+    format_line(start.elapsed(), &s, done, install_stage)
+}
+fn format_line(elapsed: Duration, s: &progress::State, done: usize, install_stage: Option<&str>) -> String {
+    let mut line = format!("[{:.0}s] {}", elapsed.as_secs_f64(), s.phase);
     if s.total > 0 {
         line.push_str(&format!(" {done}/{} ({:.0}%)", s.total, 100. * done as f64 / s.total as f64));
     }
@@ -19,12 +22,16 @@ fn line(start: Instant) -> String {
         line.push_str(" — ");
         line.push_str(stage);
     }
-    let show_samples = s.samples_total > 0 && matches!(s.phase, progress::Phase::Render(_));
-    if show_samples {
-        line.push_str(&format!("; sample passes recorded {}/{}, GPU completed {}/{}{}", s.samples_recorded, s.samples_total, s.samples_done.load(std::sync::atomic::Ordering::Relaxed).min(s.samples_total), s.samples_total,
-            if s.samples_recorded == s.samples_total { "; waiting for GPU/output" } else { "" }));
+    let rendering = s.samples_total > 0 && matches!(s.phase, progress::Phase::Render(_));
+    let waiting = if s.samples_recorded == s.samples_total { "; waiting for GPU/output" } else { "" };
+    // A one-pass frame (raster) resets its counter every frame, so in a frame range the counts
+    // would read 0/1 throughout; the frame tally reports that progress. A single frame keeps them.
+    if rendering && (s.samples_total > 1 || s.total <= 1) {
+        line.push_str(&format!("; sample passes recorded {}/{}, GPU completed {}/{}{waiting}", s.samples_recorded, s.samples_total, s.samples_done.load(std::sync::atomic::Ordering::Relaxed).min(s.samples_total), s.samples_total));
+    } else if rendering {
+        line.push_str(waiting);
     }
-    if show_samples && !s.medium_majorants.is_empty() {
+    if rendering && !s.medium_majorants.is_empty() {
         let mut media = s.medium_majorants.iter().collect::<Vec<_>>();
         media.sort_by(|a, b| b.1.total_cmp(a.1));
         let listed = media.iter().take(3).map(|(name, value)| format!("{name:?} {}", progress::significant(**value)))
@@ -75,3 +82,41 @@ impl Monitor {
     }
 }
 impl Drop for Monitor { fn drop(&mut self) { self.join(false); } }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rendering(frames: usize, done: usize, recorded: usize, passes: usize) -> String {
+        let state = progress::State {
+            phase: progress::Phase::Render("Render"), total: frames, samples_recorded: recorded, samples_total: passes,
+            ..Default::default()
+        };
+        format_line(Duration::from_secs(12), &state, done, None)
+    }
+
+    #[test]
+    fn one_pass_frames_in_a_range_report_the_frame_tally_and_gpu_waits() {
+        assert_eq!(rendering(2300, 253, 0, 1), "[12s] Render 253/2300 (11%)");
+        // Recording is done and the frame waits on the GPU: a stall stays visible.
+        assert_eq!(rendering(2300, 253, 1, 1), "[12s] Render 253/2300 (11%); waiting for GPU/output");
+    }
+
+    #[test]
+    fn a_single_one_pass_frame_keeps_its_gpu_progress() {
+        assert_eq!(rendering(1, 0, 0, 1), "[12s] Render 0/1 (0%); sample passes recorded 0/1, GPU completed 0/1");
+        assert_eq!(rendering(1, 0, 1, 1),
+            "[12s] Render 0/1 (0%); sample passes recorded 1/1, GPU completed 0/1; waiting for GPU/output");
+    }
+
+    #[test]
+    fn multi_pass_frames_report_sample_passes() {
+        assert_eq!(rendering(10, 2, 3, 64), "[12s] Render 2/10 (20%); sample passes recorded 3/64, GPU completed 0/64");
+    }
+
+    #[test]
+    fn phases_without_sample_passes_show_none() {
+        assert_eq!(rendering(0, 0, 0, 0), "[12s] Render");
+        assert_eq!(rendering(3, 1, 0, 0), "[12s] Render 1/3 (33%)");
+    }
+}

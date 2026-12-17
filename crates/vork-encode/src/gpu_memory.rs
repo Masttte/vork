@@ -20,7 +20,7 @@ pub struct SessionLoss(std::sync::Arc<std::sync::OnceLock<TerminalCause>>);
 pub struct GpuLost;
 impl std::fmt::Display for GpuLost {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("the GPU stopped responding; this vork process cannot use it again. Do not resubmit: quit vork and start a new session. Repeated attempts can leave a Mac GPU unresponsive")
+        f.write_str("the GPU stopped responding; this vork process cannot use it again. To retry, quit vork and start a new session, or run the command again as a new vork process. Repeated attempts can leave a Mac GPU unresponsive")
     }
 }
 impl std::error::Error for GpuLost {}

@@ -72,7 +72,7 @@ mod tests {
     #[ignore = "requires pinned Slang"]
     fn text_reads_preserve_ligatures_until_individual_graphemes_are_addressed() -> Result<()> {
         let compiler = Compiler::discover().for_paint();
-        let abi = Abi { aov_count: 0, context: Abi::spec_context(), closure: openpbr_fields() };
+        let abi = Abi::openpbr(0);
         for (expression, split, spatial) in [
             ("sample(i.plate, c.uv, c)", false, true),
             ("float4(sample(i.plate, c.uv, c).a)", false, true),
@@ -91,11 +91,7 @@ mod tests {
     #[test]
     #[ignore = "requires pinned Slang"]
     fn paint_context_is_scoped_to_paint_including_imported_helpers() -> Result<()> {
-        let abi = Abi {
-            aov_count: 0,
-            context: Abi::spec_context(),
-            closure: openpbr_fields(),
-        };
+        let abi = Abi::openpbr(0);
         let compiler = Compiler::discover();
         let dir = Workspace::new()?;
         let origin = dir.0.join("ink.slang");

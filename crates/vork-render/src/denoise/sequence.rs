@@ -189,7 +189,8 @@ fn unproject_world(cam: &CameraRecord, x: f32, y: f32, z: f32) -> Option<[f32; 3
             return None;
         }
         let scale = ortho.height / h;
-        [(x - (w - 1.) * 0.5) * scale, (y - (h - 1.) * 0.5) * scale, z]
+        let scale_x = ortho.width.map_or(scale, |width| width / w);
+        [(x - (w - 1.) * 0.5) * scale_x, (y - (h - 1.) * 0.5) * scale, z]
     } else {
         return None;
     };
@@ -223,7 +224,7 @@ fn project_world(cam: &CameraRecord, world: [f32; 3]) -> Option<[f32; 3]> {
         }
         let inv_scale = h / ortho.height;
         Some([
-            xc * inv_scale + (w - 1.) * 0.5,
+            xc * ortho.width.map_or(inv_scale, |width| w / width) + (w - 1.) * 0.5,
             yc * inv_scale + (h - 1.) * 0.5,
             zc,
         ])
@@ -1493,6 +1494,41 @@ impl SequenceWindow {
 mod tests {
     use super::*;
     use glam::{Mat4, Vec3};
+
+    #[test]
+    fn orthographic_preview_retains_close_but_distinct_widths() {
+        let mut projection = Mat4::IDENTITY;
+        projection.x_axis.x = 4093. / 4095.;
+        let camera = CameraRecord::new(Mat4::IDENTITY, projection, [2048, 2047], Some(2.), 100.);
+        let preview = camera.with_preview_film(Some([4095, 4093]), projection, true);
+        assert_eq!(preview.orthographic.unwrap().width, Some(2. / projection.x_axis.x));
+
+        projection.x_axis.x = 0.99999976;
+        let camera = CameraRecord::new(Mat4::IDENTITY, projection, [32, 32], Some(2.), 100.);
+        let preview = camera.with_preview_film(Some([64, 64]), projection, false);
+        assert_eq!(preview.orthographic.unwrap().width, Some(2. / projection.x_axis.x));
+    }
+
+    #[test]
+    fn orthographic_preview_projects_in_grid_pixels() {
+        let projection = glam::Mat4::orthographic_rh(-1., 1., -4., 4., 0.1, 100.);
+        let camera = CameraRecord::new(glam::Mat4::IDENTITY, projection, [16, 40], Some(8.), 100.);
+        assert!(camera.into_value()["orthographic"].get("width").is_none());
+        let proportional = CameraRecord::new(Mat4::IDENTITY, projection, [16, 64], Some(8.), 100.)
+            .with_preview_film(Some([32, 128]), projection, true);
+        assert!(proportional.orthographic.unwrap().width.is_none());
+        let preview = camera.with_preview_film(Some([20, 80]), projection, true);
+        assert_eq!(preview.into_value()["orthographic"]["width"], 2.);
+        // Half a metre right and two metres up span a quarter of each axis.
+        let world = [0.5, 2., -2.];
+        // A custom calibration can also stretch a square target film.
+        let square = CameraRecord::new(Mat4::IDENTITY, projection, [32, 32], Some(8.), 100.)
+            .with_preview_film(Some([64, 64]), projection, false);
+        assert_eq!(project_world(&square, world).unwrap(), [23.5, 7.5, 2.]);
+        let pixel = project_world(&preview, world).unwrap();
+        assert_eq!(pixel, [11.5, 9.5, 2.]);
+        assert_eq!(unproject_world(&preview, pixel[0], pixel[1], pixel[2]), Some(world));
+    }
 
     fn test_camera(tx: f32) -> CameraRecord {
         let view = Mat4::look_at_rh(Vec3::new(tx, 0., 5.), Vec3::new(tx, 0., 0.), Vec3::Y);

@@ -116,7 +116,7 @@ struct SphereGrid : IImplicitGrid {{
     results[8u*{count}u+id.x]=float4(float(emitted),exhausted ? 1. : 0.,stable ? 1. : 0.,0.);
     Grid grid;grid.cell=cell;grid.accelerated=false;grid.wide=false;
     let extent=1.-1./float3(grid.dimensions());
-    let surface=implicit_grid_hit(grid,0.,(2.*input.start.xyz-1.)*extent,2.*(input.end.xyz-input.start.xyz)*extent,0.,1.);
+    let surface=vork_device_call_implicit_grid_hit(grid,0.,(2.*input.start.xyz-1.)*extent,2.*(input.end.xyz-input.start.xyz)*extent,0.,1.);
     let normal=any(surface.gradient!=float3(0.)) ? normalize(surface.gradient) : float3(0.);
     results[{count}u+id.x]=float4(normal,surface.valid ? (surface.found ? surface.distance : -1.) : -2.);
     if(surface.found) {{
@@ -128,27 +128,27 @@ struct SphereGrid : IImplicitGrid {{
     // keep the analytic oracle above on its original small grid.
     grid.wide=true;grid.accelerated=false;
     let large_extent=1.-1./float3(grid.dimensions());
-    let dense=implicit_grid_hit(grid,0.,(2.*input.start.xyz-1.)*large_extent,2.*(input.end.xyz-input.start.xyz)*large_extent,0.,1.);
+    let dense=vork_device_call_implicit_grid_hit(grid,0.,(2.*input.start.xyz-1.)*large_extent,2.*(input.end.xyz-input.start.xyz)*large_extent,0.,1.);
     grid.accelerated=true;
-    let skipped=implicit_grid_hit(grid,0.,(2.*input.start.xyz-1.)*large_extent,2.*(input.end.xyz-input.start.xyz)*large_extent,0.,1.);
+    let skipped=vork_device_call_implicit_grid_hit(grid,0.,(2.*input.start.xyz-1.)*large_extent,2.*(input.end.xyz-input.start.xyz)*large_extent,0.,1.);
     results[4u*{count}u+id.x]=float4(skipped.gradient,skipped.valid ? (skipped.found ? skipped.distance : -1.) : -2.);
     results[5u*{count}u+id.x]=float4(dense.gradient,dense.valid ? (dense.found ? dense.distance : -1.) : -2.);
     if(id.x==0u) {{
         FullGrid full;
-        let entry=implicit_grid_hit(full,0.,float3(-2.,0.,0.),float3(2.,0.,0.),0.,4.);
-        let exit=implicit_grid_hit(full,0.,float3(0.),float3(0.,0.,4.),0.,4.);
-        let short_ray=implicit_grid_hit(full,0.,float3(0.),float3(0.,0.,4.),0.,.2);
+        let entry=vork_device_call_implicit_grid_hit(full,0.,float3(-2.,0.,0.),float3(2.,0.,0.),0.,4.);
+        let exit=vork_device_call_implicit_grid_hit(full,0.,float3(0.),float3(0.,0.,4.),0.,4.);
+        let short_ray=vork_device_call_implicit_grid_hit(full,0.,float3(0.),float3(0.,0.,4.),0.,.2);
         results[6u*{count}u+2u]=float4(entry.gradient,entry.found && entry.boundary ? entry.distance : -1.);
         results[6u*{count}u+3u]=float4(exit.gradient,exit.found && exit.boundary ? exit.distance : -1.);
         results[6u*{count}u+4u]=float4(short_ray.valid ? 1. : 0.,short_ray.found ? 1. : 0.,0.,0.);
         EmptyGrid empty;
         // This ray cycled after reprojection rounded behind another cell face.
-        let missed=implicit_grid_hit(empty,0.,float3(-.560008347,.341729373,-.903421700),float3(.175251395,.401508659,.822773635),0.,1e30);
+        let missed=vork_device_call_implicit_grid_hit(empty,0.,float3(-.560008347,.341729373,-.903421700),float3(.175251395,.401508659,.822773635),0.,1e30);
         results[6u*{count}u]=float4(missed.valid ? 1. : 0.,missed.found ? 1. : 0.,0.,0.);
         // A ray offset can exceed the remaining finite shadow chord.
-        let exhausted=implicit_grid_hit(empty,0.,float3(0.),float3(1.,0.,0.),1e-6,1e-8);
-        let nonfinite=implicit_grid_hit(empty,0.,float3(0.),float3(1.,0.,0.),asfloat(0x7fc00000u),1.);
-        let stationary=implicit_grid_hit(empty,0.,float3(0.),float3(0.),1.,0.);
+        let exhausted=vork_device_call_implicit_grid_hit(empty,0.,float3(0.),float3(1.,0.,0.),1e-6,1e-8);
+        let nonfinite=vork_device_call_implicit_grid_hit(empty,0.,float3(0.),float3(1.,0.,0.),asfloat(0x7fc00000u),1.);
+        let stationary=vork_device_call_implicit_grid_hit(empty,0.,float3(0.),float3(0.),1.,0.);
         results[6u*{count}u+1u]=float4(exhausted.valid ? 1. : 0.,exhausted.found ? 1. : 0.,nonfinite.valid ? 1. : 0.,stationary.valid ? 1. : 0.);
     }}
     SphereGrid sphere;
@@ -327,9 +327,9 @@ struct Grid:IImplicitGrid {{
 [shader("compute")][numthreads(64,1,1)] void numerical_test(uint3 id:SV_DispatchThreadID) {{
     if(id.x>={count}u) return;
     Grid grid;grid.input=cases[id.x];grid.accelerated=false;
-    let a=implicit_grid_hit(grid,0.,grid.input.origin.xyz,grid.input.direction.xyz,0.,grid.input.interval.x);
+    let a=vork_device_call_implicit_grid_hit(grid,0.,grid.input.origin.xyz,grid.input.direction.xyz,0.,grid.input.interval.x);
     grid.accelerated=true;
-    let b=implicit_grid_hit(grid,0.,grid.input.origin.xyz,grid.input.direction.xyz,0.,grid.input.interval.x);
+    let b=vork_device_call_implicit_grid_hit(grid,0.,grid.input.origin.xyz,grid.input.direction.xyz,0.,grid.input.interval.x);
     results[id.x]=float4(a.found ? a.distance : -1.,b.found ? b.distance : -1.,(a.valid ? 1. : 0.)+(b.valid ? 1. : 0.),all(isfinite(a.gradient)) && all(isfinite(b.gradient)) ? 1. : 0.);
 }}
 "#,count=cases.len());
@@ -363,6 +363,7 @@ fn extreme_ray_geometry_helpers_stay_finite() -> Result<()> {
 import vork_constants;
 import vork_prelude;
 import hit_geometry;
+import stream;
 [[vk::binding(0,0)]] RWStructuredBuffer<float4> results;
 [shader("compute")][numthreads(1,1,1)] void numerical_test(uint3 id:SV_DispatchThreadID) {
     let nan = asfloat(0x7fc00000u);
@@ -383,9 +384,18 @@ import hit_geometry;
         float3(3e38, 0., 0.), float3(REG_FP32_MAX), float3(1., 1., 1.), float3(1., 0., 0.)), 0.);
     // Segment normalization avoids length() squaring overflow above sqrt(FLT_MAX) (~1.8e19).
     results[5] = surface_ray_connection(
-        float3(0., 0., 1.25e32), float3(0.), float3(0., 0., 1.), 2.);
+        float3(0., 0., 2e38), float3(0.), float3(0., 0., 1.), 2.);
     results[6] = finite_ray_segment(float3(-3e38, 0., 0.), float3(3e38, 0., 0.));
     results[7] = finite_ray_segment(float3(1., 2., 3.), float3(1., 2., 3.));
+    results[8] = finite_ray_segment(float3(0.), float3(-2e38, 1.5e38, 0.));
+    let face=cross(float3(0.,1e19,0.),float3(0.,0.,2e19));
+    let winding=finite_unit_normal(face,float3(0.,0.,1.));
+    results[10] = float4(surface_ray_origin(float3(0.),float3(1.),winding,float3(1.,0.,0.)),0.);
+    let min_normal=asfloat(0x00800000u);
+    results[11] = float4(surface_ray_origin(
+        float3(0.),float3(min_normal,0.,0.),float3(asfloat(0x7f000000u),0.,0.),float3(1.,0.,0.)),0.);
+    results[9] = float4(surface_ray_origin(
+        float3(0.), float3(1.), float3(2e38, 0., 0.), float3(1., 0., 0.)), 0.);
 }
 "#;
     let entries = [pipelines::buffer_entry(
@@ -394,7 +404,7 @@ import hit_geometry;
         wgpu::BufferBindingType::Storage { read_only: false },
     )];
     let (pipeline, errors) = medium::test_loop_pipeline(&renderer, shader, &medium::Native::default(), &entries, (1, 1, 1))?;
-    let bytes = (8 * 16) as u64;
+    let bytes = (12 * 16) as u64;
     let output = renderer.device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("extreme ray geometry results"),
         size: bytes,
@@ -435,13 +445,91 @@ import hit_geometry;
     assert_eq!(&r[2][..3], &[0.25, 0.25, 0.5], "normal barycentrics must be preserved: {:?}", r[2]);
     assert!(r[3][..3].iter().all(|v| v.is_finite()) && r[3][0] == f32::MAX, "overflowed triangle world must clamp finitely: {:?}", r[3]);
     assert!(r[4][..3].iter().all(|v| v.is_finite()), "extreme surface_ray_origin must remain finite: {:?}", r[4]);
-    assert!(r[5].iter().all(|v| v.is_finite()) && (r[5][2] + 1.).abs() < 1e-5 && (r[5][3] - 1.25e32).abs() / 1.25e32 < 1e-5,
+    assert!(r[5].iter().all(|v| v.is_finite()) && (r[5][2] + 1.).abs() < 1e-5 && (r[5][3] - 2e38).abs() / 2e38 < 1e-5,
         "surface_ray_connection must avoid length() overflow above sqrt(FLT_MAX): {:?}", r[5]);
     assert!(r[6].iter().all(|v| v.is_finite()) && (r[6][0] - 1.).abs() < 1e-5 && r[6][3] == f32::MAX,
         "opposite extreme finite_ray_segment must stay unit and finite: {:?}", r[6]);
     assert_eq!(r[7], [0., 0., 0., 0.], "zero-length segment must return w==0: {:?}", r[7]);
+    for (actual, expected) in r[8][..3].iter().zip([-0.8, 0.6, 0.]) {
+        assert!((actual - expected).abs() < 1e-5, "extreme diagonal direction: {:?}", r[8]);
+    }
+    assert!((r[8][3] / 2.5e38 - 1.).abs() < 1e-5, "representable diagonal distance: {:?}", r[8]);
+    assert!(r[9][0] >= 1. && r[9][0] < 1.00001 && r[9][1..3] == [0., 0.],
+        "extreme geometric normal must offset the origin along its axis: {:?}", r[9]);
+    assert!(r[10][0] >= 1. && r[10][0] < 1.00001 && r[10][1..3] == [0., 0.],
+        "extreme triangle winding must offset the ray along +X: {:?}", r[10]);
+    assert!(r[11][0] >= f32::MIN_POSITIVE && r[11][0] <= f32::from_bits(f32::MIN_POSITIVE.to_bits() + 2),
+        "extreme normal must preserve the smallest normal position error: {:?}", r[11]);
     drop(mapped);
     read.unmap();
     renderer.errors.check()?;
+    Ok(())
+}
+
+/// Slang drops `[unroll]` for Metal (#6664). The emitted Metal must index every
+/// corner array (`ImplicitCell`, boundary and shading-gradient samples) with
+/// constants, for raster and path admission alike.
+#[test]
+#[ignore = "requires pinned Slang"]
+fn metal_field_corner_arrays_have_constant_indices() -> Result<()> {
+    let abi = programs::abi();
+    let mut owned = abi.native_modules();
+    owned[0].1 = abi.module();
+    let mut modules = crate::native::SOURCES.to_vec();
+    modules.extend(owned.iter().map(|(name, source)| (name.as_str(), source.as_str())));
+    modules.push(("field_corner_probe", r#"
+import implicit_grid;
+import implicit_normal;
+struct Grid:IImplicitGrid {
+    uint3 dimensions() {return uint3(samples[0],samples[1],samples[2]);}
+    float value(uint3 c) {return asfloat(samples[3u+c.x+7u*(c.y+7u*c.z)]);}
+    uint cell_step(uint3 cell) {return samples[400u+cell.x];}
+};
+[[vk::binding(0,0)]] RWStructuredBuffer<uint> samples;
+[shader("compute")][numthreads(1,1,1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    Grid grid;
+    let p=asfloat(uint3(samples[id.x],samples[id.x+1u],samples[id.x+2u]));
+    let hit=vork_device_call_implicit_grid_hit(grid,0.,p,p.zxy,0.,asfloat(samples[id.x+3u]));
+    let normal=implicit_shading_gradient(grid,p);
+    let boundary=implicit_boundary_value(grid,0.,p);
+    samples[id.x]=asuint(hit.distance+normal.x+boundary)+uint(hit.valid);
+}"#));
+    let (_, target, flags) = crate::forward_variant::METAL_TARGET;
+    let compiler = vork_slang::Compiler::discover();
+    for (label, extra) in [("raster", &["-DVORK_APPROXIMATE_FIELD_ADMISSION"][..]), ("path", &[][..])] {
+        let mut args = vec!["-target", target];
+        args.extend_from_slice(extra);
+        args.extend_from_slice(crate::forward_variant::SLANG_FLAGS);
+        args.extend_from_slice(flags);
+        let code = compiler.compile_modules(&modules, "field_corner_probe", &[("main", "compute")], &args)?;
+        let msl = std::str::from_utf8(&code)?;
+        // Every local or member declared as an 8- or 48-entry float array.
+        let mut arrays = Vec::new();
+        for declaration in ["array<float, int(8)>", "array<float, int(48)>"] {
+            for (at, _) in msl.match_indices(declaration) {
+                let rest = msl[at + declaration.len()..].trim_start();
+                let name: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+                if !name.is_empty() && !arrays.contains(&name) { arrays.push(name); }
+            }
+        }
+        assert!(!arrays.is_empty(), "{label}: emitted Metal declares no corner arrays");
+        // M1/M2-family GPUs receive the march as a call (vork-slang metal_source::for_architecture).
+        let g14 = vork_slang::metal_source::for_architecture(msl, "applegpu_g14g")
+            .unwrap_or_else(|| panic!("{label}: no vork_device_call_implicit_grid_hit definition to outline"));
+        assert!(g14.contains("__attribute__((noinline)) vork_device_call_implicit_grid_hit"),
+            "{label}: field march is not outlined for G14");
+        for name in &arrays {
+            for (at, _) in msl.match_indices(&format!("{name}[")) {
+                // Skip longer identifiers that merely end with this name.
+                if msl[..at].chars().last().is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') { continue; }
+                let index = &msl[at + name.len() + 1..];
+                let index = &index[..index.find(']').unwrap()];
+                let constant = index.strip_prefix("int(").and_then(|i| i.strip_suffix(')')).unwrap_or(index);
+                assert!(constant.trim_end_matches('U').parse::<u32>().is_ok(),
+                    "{label}: runtime index `{name}[{index}]` reaches Apple's compiler");
+            }
+        }
+    }
     Ok(())
 }

@@ -59,7 +59,7 @@ features disabled and shared LGPL libraries, with matching source and notices
 retained in `/opt/ffmpeg/notices`. There is no libx264 fallback in this image;
 a working NVIDIA video encoder is required for H.264 video. `vork setup` reports libx264 as absent: native NVENC needs FFmpeg to mux, not
 libx264. Setup exits successfully without libx264. Slang, OIDN, portable
-shaders, the Preview License and all release notices accompany the executable.
+shaders, the licence and all release notices accompany the executable.
 Ubuntu OS utilities retain their own
 licenses, including GPL; the FFmpeg license check applies to its configured
 binaries.

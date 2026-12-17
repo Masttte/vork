@@ -761,11 +761,22 @@ fn check_authored_normal_warning_sources(distinct_materials: bool, expected: &[(
 #[test]
 #[ignore = "publishes and renders takes; requires a supported GPU and pinned Slang"]
 fn simulation_take_refuses_nonfinite_values_at_the_producing_tick() {
+    run_simulation_check("nonfinite");
+}
+
+#[test]
+#[ignore = "renders a sparse volume; requires a supported GPU and pinned Slang"]
+fn sparse_shutter_capture_handles_a_shrinking_tile_directory() {
+    run_simulation_check("shutter");
+}
+
+fn run_simulation_check(case: &str) {
     let test = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/sim_nonfinite_takes.py");
     assert!(Command::new("python3")
         .arg(test)
+        .arg(case)
         .env("VORK_BIN", support::binary())
-        .status().expect("run take publication checks").success());
+        .status().expect("run simulation check").success());
 }
 
 // Sizzle's origami wood normalised a zero-length tangent. A NaN tangent (base or

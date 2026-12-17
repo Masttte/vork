@@ -174,7 +174,14 @@ pub(crate) struct CompilerState {
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 #[derive(Default)]
 struct DeferredSegments {
-    by_recipe: std::collections::HashMap<[u8; 32], (PathBuf, Arc<std::sync::OnceLock<()>>)>,
+    by_recipe: std::collections::HashMap<[u8; 32], Vec<Arc<DeferredSegment>>>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+struct DeferredSegment {
+    rank: usize,
+    path: PathBuf,
+    loaded: OnceLock<()>,
 }
 
 struct CacheState {
@@ -463,7 +470,7 @@ impl NativeCache {
                     hal.enable_pipeline_cache_segments(cache, std::iter::empty());
                     for path in paths {
                         if writer.load_segment(&path, |data, recipes| unsafe {
-                            hal.import_pipeline_cache_segment(cache, data, recipes)
+                            hal.import_pipeline_cache_segment(cache, data, recipes, 1)
                         }).is_some() {
                             imported = true;
                             break;
@@ -506,10 +513,11 @@ impl NativeCache {
             state.segmented = cache.with_hal_cache::<wgpu::hal::api::Vulkan, _>(|cache| {
                 hal.enable_pipeline_cache_segments(cache, known.keys.iter().copied());
                 if let PipelineTarget::Native(writer) = &known.target && let Some(writer) = writer.upgrade() {
-                    let prepared_keys = known.keys.clone();
-                    let indexed = writer.index_segments(&prepared_keys, prepared_empty, |data, recipes| {
+                    let mut rank = 0;
+                    let indexed = writer.index_segments(prepared_empty, |data, recipes| {
                         // The writer bounds these validated entries to this driver and device.
-                        if unsafe { hal.import_pipeline_cache_segment(cache, data, recipes) } {
+                        rank += 1;
+                        if unsafe { hal.import_pipeline_cache_segment(cache, data, recipes, rank) } {
                             bytes += data.len();
                             known.keys.extend(recipes);
                             true
@@ -517,12 +525,13 @@ impl NativeCache {
                             false
                         }
                     });
-                    known.keys.extend(indexed.keys().copied());
-                    let mut gates: std::collections::HashMap<PathBuf, Arc<std::sync::OnceLock<()>>> =
-                        std::collections::HashMap::new();
-                    for (recipe, path) in indexed {
-                        let gate = gates.entry(path.clone()).or_default().clone();
-                        deferred.by_recipe.insert(recipe, (path, gate));
+                    for (path, recipes) in indexed {
+                        rank += 1;
+                        let segment = Arc::new(DeferredSegment { rank, path, loaded: OnceLock::new() });
+                        for recipe in recipes {
+                            known.keys.insert(recipe);
+                            deferred.by_recipe.entry(recipe).or_default().push(segment.clone());
+                        }
                     }
                 }
             }).is_some();
@@ -570,7 +579,7 @@ struct Saved {
     created: usize,
     hash: Option<blake3::Hash>,
     #[cfg(any(target_os = "linux", target_os = "windows"))]
-    segment: Option<wgpu::hal::vulkan::PipelineCacheSegment>,
+    segments: Vec<wgpu::hal::vulkan::PipelineCacheSegment>,
     #[cfg(target_os = "macos")]
     archive: Option<SavedArchive>,
     #[cfg(target_os = "macos")]
@@ -801,7 +810,7 @@ impl CacheState {
                 created: 0,
                 hash,
                 #[cfg(any(target_os = "linux", target_os = "windows"))]
-                segment: None,
+                segments: Vec::new(),
                 #[cfg(target_os = "macos")]
                 archive: None,
                 #[cfg(target_os = "macos")]
@@ -942,10 +951,20 @@ impl Compiler {
             return;
         }
         let key = *recipe.as_bytes();
-        let Some((path, gate)) = state.deferred_segments.lock().unwrap().by_recipe.get(&key).cloned() else {
+        let Some(segments) = state.deferred_segments.lock().unwrap().by_recipe.get(&key).cloned() else {
             return;
         };
-        gate.get_or_init(|| {
+        for segment in segments { self.load_deferred_segment(state, &segment); }
+        let mut deferred = state.deferred_segments.lock().unwrap();
+        deferred.by_recipe.remove(&key);
+        if deferred.by_recipe.is_empty() {
+            state.has_deferred_segments.store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    fn load_deferred_segment(&self, state: &CacheState, segment: &DeferredSegment) {
+        segment.loaded.get_or_init(|| {
             if let Blob::Native { target: PipelineTarget::Native(writer), .. } = &state.persistence.blob
                 && let (Some(writer), Some(cache), Some(hal)) = (
                     writer.upgrade(),
@@ -954,53 +973,29 @@ impl Compiler {
                 )
             {
                 cache.with_hal_cache::<wgpu::hal::api::Vulkan, _>(|cache| {
-                    writer.load_segment(&path, |data, recipes| {
+                    writer.load_segment(&segment.path, |data, recipes| {
                         // The writer bounds these validated entries to this driver and device.
-                        unsafe { hal.import_pipeline_cache_segment(cache, data, recipes) }
+                        unsafe { hal.import_pipeline_cache_segment(cache, data, recipes, segment.rank) }
                     });
                 });
             }
         });
-        let mut deferred = state.deferred_segments.lock().unwrap();
-        deferred.by_recipe.retain(|_, (candidate, _)| candidate != &path);
-        if deferred.by_recipe.is_empty() {
-            state.has_deferred_segments.store(false, std::sync::atomic::Ordering::Release);
-        }
     }
 
-    /// Import every remaining deferred segment into the live Vulkan cache so a
-    /// setup consolidation archive exports all indexed recipes and cleans up
-    /// their segment files.
+    /// Include all indexed recipes when exporting the setup archive.
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     fn load_all_deferred_segments(&self) {
         let state = self.cache.get();
         if !state.segmented || !state.has_deferred_segments.load(std::sync::atomic::Ordering::Acquire) {
             return;
         }
-        let entries: Vec<(PathBuf, Arc<std::sync::OnceLock<()>>)> = {
+        let entries = {
             let mut deferred = state.deferred_segments.lock().unwrap();
-            let values = deferred.by_recipe.values().cloned().collect();
-            deferred.by_recipe.clear();
             state.has_deferred_segments.store(false, std::sync::atomic::Ordering::Release);
-            values
+            std::mem::take(&mut deferred.by_recipe)
         };
-        if let Blob::Native { target: PipelineTarget::Native(writer), .. } = &state.persistence.blob
-            && let (Some(writer), Some(cache), Some(hal)) = (
-                writer.upgrade(),
-                state.cache.as_ref(),
-                unsafe { self.device.as_hal::<wgpu::hal::api::Vulkan>() },
-            )
-        {
-            for (path, gate) in entries {
-                gate.get_or_init(|| {
-                    cache.with_hal_cache::<wgpu::hal::api::Vulkan, _>(|cache| {
-                        writer.load_segment(&path, |data, recipes| {
-                            // The writer bounds these validated entries to this driver and device.
-                            unsafe { hal.import_pipeline_cache_segment(cache, data, recipes) }
-                        });
-                    });
-                });
-            }
+        for segment in entries.into_values().flatten() {
+            self.load_deferred_segment(state, &segment);
         }
     }
 
@@ -1127,17 +1122,18 @@ impl Compiler {
         let Some(writer) = writer.upgrade() else { return Ok(true); };
         let created = self.created();
         let publish = |saved: &mut Saved| -> Result<bool> {
-            if let Some(segment) = &saved.segment {
+            while let Some(segment) = saved.segments.last() {
                 let written = self.publish("pipeline-segment", segment.data.len(), ||
                     writer.publish_segment(&segment.data, &segment.recipes))?;
-                saved.segment = None;
+                saved.segments.pop();
                 if !written {
                     static WARNED: std::sync::Once = std::sync::Once::new();
                     WARNED.call_once(|| diagnostic!(
                         "WARNING: Pipeline cache store budget refused a Vulkan cache segment. New entries remain available in this process."
                     ));
+                    saved.segments.clear();
+                    return Ok(false);
                 }
-                return Ok(written);
             }
             Ok(true)
         };
@@ -1147,20 +1143,20 @@ impl Compiler {
         let capture = matches!(retry, Ok(true));
         let segment = cache.with_hal_cache::<Vulkan, _>(|cache| {
             if !hal.pipeline_cache_segment_pending(cache) {
-                return Ok(None);
+                return Ok(Vec::new());
             }
             let step = capture.then(|| crate::timing::begin_cache_save(&self.device, "serialize", "pipeline-segment"));
             // The HAL device and cache both belong to this compiler.
             let segment = unsafe { hal.take_pipeline_cache_segment(cache, capture) };
             if let Some(step) = step {
-                step.finish(segment.as_ref().ok().and_then(Option::as_ref).map_or(0, |s| s.data.len()), segment.is_ok());
+                step.finish(segment.as_ref().map_or(0, |items| items.iter().map(|s| s.data.len()).sum()), segment.is_ok());
             }
             segment
         }).transpose()?;
         if !retry? {
             return Ok(false);
         }
-        saved.segment = segment.flatten();
+        saved.segments = segment.unwrap_or_default();
         let written = publish(saved)?;
         if written {
             saved.created = created;
@@ -1273,7 +1269,7 @@ impl Compiler {
             // A serialized batch is retained across a failed write, after its
             // driver handles have been drained. Retry it at the next milestone.
             if !pending && !persistence.saved.try_lock().ok()
-                .is_some_and(|saved| saved.as_ref().is_some_and(|saved| saved.segment.is_some())) {
+                .is_some_and(|saved| saved.as_ref().is_some_and(|saved| !saved.segments.is_empty())) {
                 return;
             }
         }
@@ -1339,8 +1335,6 @@ impl Compiler {
             self.load_all_deferred_segments();
             let mut saved = self.cache.get().persistence.saved.lock().unwrap();
             let saved = saved.as_mut().expect("live compiler");
-            type Vulkan = wgpu::hal::api::Vulkan;
-            let hal = unsafe { self.device.as_hal::<Vulkan>() }.expect("segmented Vulkan device");
             let cache = self.cache().expect("segmented Vulkan cache");
             let Blob::Native { target: PipelineTarget::Native(writer), .. } = &self.cache.get().persistence.blob
             else { unreachable!("segmented cache without a writer"); };
@@ -1353,12 +1347,16 @@ impl Compiler {
                 let known = self.cache.get().known.lock().unwrap();
                 (known.sorted_bytes(), self.created())
             };
-            let drained = cache.with_hal_cache::<Vulkan, _>(|cache| {
-                // Both owners belong to this compiler. Setup exports the live
-                // archive below, so there is no separate batch to serialize.
-                unsafe { hal.take_pipeline_cache_segment(cache, false) }
-            }).expect("segmented Vulkan cache")?;
-            debug_assert!(drained.is_none());
+            // A checkpoint may win the save lock before the background writer.
+            // Preserve the standalone capture before exporting the merged archive.
+            let previous = saved.created;
+            if let Err(error) = self.save_segments(saved) {
+                // Publication uses a separate staging directory. A failed write
+                // leaves the drained handles live for the consolidated export.
+                if !error.is::<std::io::Error>() { return Err(error); }
+                diagnostic!("WARNING: Could not write a standalone Vulkan cache segment: {error:#}. Continuing with the setup archive.");
+            }
+            saved.created = previous;
             #[cfg(test)]
             _after_drain();
             let data = cache.get_data().context("driver refused to export the setup cache")?;
@@ -1376,7 +1374,6 @@ impl Compiler {
                 let mut known = self.cache.get().known.lock().unwrap();
                 known.added = known.keys.len() * 32 != keys.len();
             }
-            saved.segment = None;
             saved.created = created;
             return Ok(());
         }
@@ -2227,7 +2224,10 @@ mod known_persistence_tests {
             power_preference: wgpu::PowerPreference::HighPerformance,
             ..Default::default()
         }))?;
-        let info = adapter.get_info();
+        // The package can supply a donor even to a fresh local store. Give
+        // both opens a private cache identity while using the real driver.
+        let mut info = adapter.get_info();
+        info.name.push_str(" (whole-cache persistence fixture)");
         let open_device = || pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             required_features: wgpu::Features::PIPELINE_CACHE,
             ..Default::default()
@@ -2454,7 +2454,7 @@ mod known_persistence_tests {
             }
         }
 
-        // Consolidating setup replaces absorbed segments with a clean archive pair.
+        // Keep standalone keyed captures in case the merged archive misses.
         let mut prepared_bytes = Vec::new();
         for (compiler, size) in setup_compilers.into_iter().zip([7, 9]) {
             compiler.checkpoint_setup_cache()?;
@@ -2462,7 +2462,7 @@ mod known_persistence_tests {
             let bytes = disk_cache::read_pipeline(&compiler.cache_report().path).unwrap().len();
             prepared_bytes.push((bytes, size));
         }
-        assert_eq!(segment_count()?, 0, "consolidated setup checkpoint must remove absorbed segments");
+        assert_eq!(segment_count()?, 2, "setup must preserve both keyed fallbacks");
 
         let (reopened, _queue) = open_device()?;
         for ((compiler, (expected, size)), recipe) in [general(&reopened), queued(&reopened)]
@@ -2475,7 +2475,7 @@ mod known_persistence_tests {
             assert!(!compiler.save_pending(), "warm pipeline hit must not queue publication");
             compiler.save()?;
         }
-        assert_eq!(segment_count()?, 0);
+        assert_eq!(segment_count()?, 2);
         Ok(())
     }
 
@@ -2538,14 +2538,17 @@ mod known_persistence_tests {
             let compiler = open_compiler(&device);
             compiler.save_batch_at_finish();
 
-            // Compile the first pipeline before the checkpoint begins.
+            // Drain multiple keyed creations together before the racing job.
             if use_path_pipeline {
+                compiler.path_pipeline(Some(blake3::hash(b"second checkpoint recipe")), |cache|
+                    Ok(compile_raw(&device, cache, first_tag.wrapping_add(10))))?;
                 compiler.path_pipeline(Some(first_recipe), |cache| Ok(compile_raw(&device, cache, first_tag)))?;
             } else {
                 compiler.record_creation(Some(first_recipe), || Ok(compile_raw(&device, compiler.cache(), first_tag)))?;
             }
             assert!(pending(&device, &compiler));
 
+            let before = compiler.created();
             let (start_worker, worker_start) = mpsc::channel();
             let (worker_done_tx, worker_done_rx) = mpsc::channel();
             let timeout = Duration::from_secs(10);
@@ -2577,6 +2580,11 @@ mod known_persistence_tests {
                 worker.join().unwrap()
             })?;
 
+            if use_path_pipeline {
+                assert_eq!(std::fs::read_dir(root.path())?.filter(|entry| entry.as_ref().is_ok_and(|e|
+                    e.file_name().to_string_lossy().contains(".pipeline-v3.segment-"))).count(), 2,
+                    "checkpoint must retain both standalone path captures");
+            }
             // Check the on-disk checkpoint immediately as if setup were interrupted
             // here: every persisted recipe must reconstruct from the checkpoint bytes.
             {
@@ -2598,14 +2606,18 @@ mod known_persistence_tests {
 
             // The racing pipeline finished after the drain, so it must still be
             // pending and must not be counted in the checkpoint's saved creations.
-            assert_eq!(compiler.created(), 2);
-            assert_eq!(compiler.saved().0, 1, "checkpoint must not count an undrained concurrent creation");
+            assert_eq!(compiler.created(), before + 1);
+            assert_eq!(compiler.saved().0, before, "checkpoint must not count an undrained concurrent creation");
             assert!(pending(&device, &compiler), "undrained concurrent pipeline must remain pending");
             assert!(compiler.is_known(&racing_recipe));
 
-            // A follow-up checkpoint drains and persists the racing pipeline cleanly.
+            // Refuse standalone staging while keeping the archive root writable.
+            let staging = root.path().join("pending-entries");
+            if staging.is_dir() { std::fs::remove_dir(&staging)?; }
+            std::fs::write(&staging, b"blocked")?;
             compiler.checkpoint_setup_cache()?;
-            assert_eq!(compiler.saved().0, 2);
+            std::fs::remove_file(staging)?;
+            assert_eq!(compiler.saved().0, before + 1);
             assert!(!pending(&device, &compiler));
             compiler.verify_saved(&compiler.cache_report().path)?;
 
@@ -2681,7 +2693,7 @@ mod known_persistence_tests {
                 let mut saved = compiler.cache.get().persistence.saved.lock().unwrap();
                 let saved = saved.as_mut().unwrap();
                 assert!(!compiler.save_segments(saved)?, "publication must hit the quota");
-                assert!(saved.segment.is_none());
+                assert!(saved.segments.is_empty());
                 assert!(!pending(), "save must release completed Vulkan cache handles");
             }
             Ok(())

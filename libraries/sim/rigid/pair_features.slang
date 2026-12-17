@@ -37,16 +37,6 @@ float3 basisMulT(Basis b, float3 v) {
     return float3(dot(b.x, v), dot(b.y, v), dot(b.z, v));
 }
 
-// Instanced shape tables store immutable local vertices and outward normals
-// once per unique shape. Transform to world space using the body's pose.
-float3 bodyVertex(PairPose pose, uint body, uint row) {
-    return pairCentre(pose, body) + rotatePairFeature(pairRotation(pose, body), local_vertex_load(row));
-}
-
-float3 bodyFaceNormal(PairPose pose, uint body, uint row) {
-    return rotatePairFeature(pairRotation(pose, body), local_normal_load(row));
-}
-
 #ifdef RIGID_COMPOUND
 float4 mulCompoundQuat(float4 a, float4 b) {
     return float4(a.w * b.xyz + b.w * a.xyz + cross(a.xyz, b.xyz),

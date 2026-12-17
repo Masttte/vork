@@ -126,7 +126,9 @@ bool path_camera_ray(uint2 pixel,PathSampler sampler,out PathCameraSampleRay res
     var camera_min=near_distance;var camera_max=frame.params.y/dot(direction,forward);
     var origin=camera_origin+direction*near_distance;
 #ifdef VORK_LIGHT_PATHS
-    PathCameraContext ctx;ctx.film_size=float2(width,height);ctx.uv=film_pixel/ctx.film_size;ctx.lens_sample=camera_sample.zw;ctx.time=frame.scene.x;
+    PathCameraContext ctx;let grid=float2(width,height);
+    ctx.film_size=frame.preview_film.x>0. ? frame.preview_film.xy : grid;
+    ctx.uv=film_pixel/grid;ctx.lens_sample=camera_sample.zw;ctx.time=frame.scene.x;
     ctx.focus_distance=asfloat(frame.camera_program.w);
     ctx.right=float3(frame.view[0].x,frame.view[1].x,frame.view[2].x);
     ctx.up=float3(frame.view[0].y,frame.view[1].y,frame.view[2].y);

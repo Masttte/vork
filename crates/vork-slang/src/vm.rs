@@ -4449,11 +4449,7 @@ mod tests {
     }
 
     fn abi_for_test() -> crate::Abi {
-        crate::Abi {
-            aov_count: 0,
-            context: crate::Abi::spec_context(),
-            closure: crate::openpbr_fields(),
-        }
+        crate::Abi::openpbr(0)
     }
 
     fn closure_field_word(abi: &crate::Abi, name: &str) -> usize {
@@ -4547,11 +4543,7 @@ Blend surface(ShadingContext ctx, Inputs inputs) {
     #[ignore = "requires pinned Slang toolchain"]
     fn compiles_real_authored_corpus_to_vm_bytecode() -> Result<()> {
         let compiler = crate::Compiler::discover();
-        let abi = crate::Abi {
-            aov_count: 0,
-            context: crate::Abi::spec_context(),
-            closure: crate::openpbr_fields(),
-        };
+        let abi = crate::Abi::openpbr(0);
         let dirs = [
             "scenes/agent-bench/night-terminal",
             "scenes/agent-bench/glassworks",

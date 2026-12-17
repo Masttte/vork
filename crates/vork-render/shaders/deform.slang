@@ -1,5 +1,6 @@
 // Packed vertex skinning and morphs, with current and previous pose rows.
 import vork_constants;
+import geometry_scale;
 
 struct Influence {
     uint4 JOINTS_0;
@@ -75,7 +76,7 @@ PoseVertex evaluate_vertex(uint i, uint pose, float4 header) {
     // Its normal has no inverse frame; retain the finite authored/morphed normal.
     if (determinant!=0.) {
         let transformed=mul(n,cofactor)*sign(determinant);
-        let scale=max(abs(transformed.x),max(abs(transformed.y),abs(transformed.z)));
+        let scale=geometry_component_scale(transformed);
         // Zero morph/leaf-tip normals remain finite until the surface's face fallback.
         n=all(isfinite(transformed)) && scale>0. ? normalize(transformed/scale) : float3(0.);
     }

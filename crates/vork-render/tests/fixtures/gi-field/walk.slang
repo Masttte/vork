@@ -33,7 +33,7 @@ void numerical_test() {
     while(walk.next(5u,true,phase)) {
         if(phase==0u) continue;
         if(phase==2u) {continuations++;continue;}
-        let root=implicit_grid_hit(Slab(),0.,float3(0.,0.,-2.),float3(0.,0.,1.),walk.minimum,4.);
+        let root=vork_device_call_implicit_grid_hit(Slab(),0.,float3(0.,0.,-2.),float3(0.,0.,1.),walk.minimum,4.);
         let t=root.distance;
         if(!walk.visit_root(geometry,16u,root.found)) {walk.phase=2u;continue;}
         let rejected=t<2. ? rejectFirst : rejectLast;

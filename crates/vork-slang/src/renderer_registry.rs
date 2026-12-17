@@ -71,6 +71,12 @@ macro_rules! constants {
             $((stringify!($name), $shader, &$name),)*
         ];
         pub fn generate(slang: bool) -> String {
+            static SLANG: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+            static WGSL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+            let source = if slang { &SLANG } else { &WGSL };
+            source.get_or_init(|| generate_source(slang)).clone()
+        }
+        fn generate_source(slang: bool) -> String {
             let shared = common::wgsl();
             let mut out = if slang { common::slang() } else { shared.clone() };
             // Runtime compiles specialize this from the declared AOV list. Shipped
@@ -235,6 +241,8 @@ constants! {
     // Published Heitz GGX fit resolution, with texel-centred linear interpolation.
     // Hammersley NDF quadrature for directional surface responses not represented by isotropic LTC/moment tables.
     REG_SURFACE_QUADRATURE_SAMPLES: u32 = 64 => "u32";
+    // Isotropic GGX against a constant World only integrates directional visibility.
+    REG_CONSTANT_WORLD_QUADRATURE_SAMPLES: u32 = 16 => "u32";
     // View-dependent substrate energy uses a bounded visible-normal integrand.
     REG_SURFACE_ALBEDO_SAMPLES: u32 = 256 => "u32";
     REG_LTC_SIZE: f32 = common::LTC_SIZE as f32 => "f32";

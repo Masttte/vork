@@ -1,6 +1,8 @@
 """Replay an exhausted component through the bundled rigid clock kernel."""
 import json
+import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 
@@ -57,8 +59,29 @@ def check(work, recipe, retained):
     assert values[receipt["exhausted"]] == retained, values
 
 
+def check_wide_sleeping_receipt(work, exhausted):
+    # One more than the resident sort width takes the Morton path. No island
+    # can exhaust a sweep in this stationary, gravity-free scene.
+    binary = os.environ["VORK_BIN"]
+    scene = {"version": 2, "geometry": {"box": {"std": "box", "size": [.1] * 3}},
+             "nodes": [{"type": "camera", "translation": [0, 0, 5]}],
+             "render": {"duration": .025, "fps": 40, "resolution": [16, 16]}}
+    bodies = [{"geometry": "box", "shape": {"type": "box", "size": [.1] * 3},
+               "translation": [i % 64, 1, i // 64], "asleep": True} for i in range(1025)]
+    options = {"name": "wide", "body": bodies, "gravity": [0, 0, 0], "dt": .0125}
+    built = subprocess.check_output([binary, "sim", "rigid", "-", "--inline"], cwd=work,
+                                    input=json.dumps({"scene": scene, "options": options}), text=True)
+    source = work / "wide.json"
+    source.write_text(json.dumps(json.loads(built)["scene"]))
+    query = [{"buffer": "wide_work_counts", "at": options["dt"]}]
+    counts, = json.loads(subprocess.check_output([binary, "ask", str(source), json.dumps(query)], cwd=work))
+    assert counts[exhausted] == 0, counts
+
+
 if __name__ == "__main__":
     recipe = json.loads(Path(sys.argv[1]).read_text())
     for retained in (0, 2):
         with tempfile.TemporaryDirectory() as work:
             check(Path(work), recipe, retained)
+    with tempfile.TemporaryDirectory() as work:
+        check_wide_sleeping_receipt(Path(work), recipe["receipt"]["exhausted"])

@@ -1,6 +1,7 @@
 import hit_geometry;
 import loop_bound;
 import point_sphere;
+import candidate_ray;
 import orthonormal_basis;
 import bsdf_microfacet;
 // Same-object spatial BSSRDF sampling. Homogeneous coefficients are frozen at
@@ -35,7 +36,7 @@ struct SubsurfaceBoundary {
     float t;float3 world;uint object;uint instance;uint primitive;float2 barycentrics;float3x4 world_to_object;
 };
 bool subsurface_sphere_exit<G:IHitGeometry>(G g,StructuredBuffer<uint> words,uint remap,uint slot,uint primitive,
-    float3 origin,float3 direction,float limit,out float t) {
+    CandidateObjectRay ray,float limit,out float t) {
     t=-1.;
 #ifdef VORK_NO_PROCEDURAL_HITS
     return false;
@@ -44,7 +45,7 @@ bool subsurface_sphere_exit<G:IHitGeometry>(G g,StructuredBuffer<uint> words,uin
     let record=instance_hit_record<G>(g,instance);
     if(hit_geometry_kind<G>(g,record)!=REG_HIT_KIND_SPHERE) return false;
     let pose=point_pose<G>(g,record,primitive);
-    t=point_sphere_exit(pose,origin,direction,limit);
+    t=point_sphere_exit(pose,ray.origin,ray.direction,limit);
     return t>=0.;
 #endif
 }
@@ -81,7 +82,7 @@ SubsurfaceBoundary subsurface_boundary<G:IHitGeometry>(G g,uint remap,Raytracing
         if(nearest.CandidateType()==CANDIDATE_PROCEDURAL_PRIMITIVE
             && words[offset+nearest.CandidateInstanceIndex()]==identity
             && subsurface_sphere_exit(g,words,remap,nearest.CandidateInstanceIndex(),nearest.CandidatePrimitiveIndex(),
-                nearest.CandidateObjectRayOrigin(),nearest.CandidateObjectRayDirection(),limit,t))
+                candidate_object_ray(nearest),limit,t))
             nearest.CommitProceduralPrimitiveHit(t);
     }
     if(nearest.CommittedStatus()==COMMITTED_PROCEDURAL_PRIMITIVE_HIT) {
@@ -108,7 +109,7 @@ SubsurfaceBoundary subsurface_boundary<G:IHitGeometry>(G g,uint remap,Raytracing
         if(query.CandidateType()==CANDIDATE_PROCEDURAL_PRIMITIVE && words[offset+query.CandidateInstanceIndex()]==identity) {
             float t;
             if(subsurface_sphere_exit(g,words,remap,query.CandidateInstanceIndex(),query.CandidatePrimitiveIndex(),
-                query.CandidateObjectRayOrigin(),query.CandidateObjectRayDirection(),limit,t)) query.CommitProceduralPrimitiveHit(t);
+                candidate_object_ray(query),limit,t)) query.CommitProceduralPrimitiveHit(t);
         } else if (query.CandidateType()==CANDIDATE_NON_OPAQUE_TRIANGLE
             && words[offset+query.CandidateInstanceIndex()]==identity
             && subsurface_side_ok(query.CandidateTriangleFrontFace(),side_mode)

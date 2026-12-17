@@ -56,10 +56,13 @@ pub(crate) fn directory(dims: Coord, keys: &[u32]) -> Result<Coord> {
         .into_iter()
         .try_fold(1u32, u32::checked_mul)
         .context("sparse directory exceeds u32")?;
-    ensure!(
-        keys.windows(2).all(|k| k[0] < k[1]) && keys.last().is_none_or(|&k| k < tiles),
-        "invalid sparse tile order or extent"
-    );
+    if let Some(row) = keys.windows(2).position(|pair| pair[0] >= pair[1]) {
+        anyhow::bail!("sparse tile keys must increase: row {row} has {}, row {} has {}",
+            keys[row], row + 1, keys[row + 1]);
+    }
+    if let Some(&last) = keys.last() {
+        ensure!(last < tiles, "tile key {last} outside 0..{tiles} for grid {dims:?}");
+    }
     Ok(coarse)
 }
 

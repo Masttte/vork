@@ -8,7 +8,7 @@ static const uint photon_bitmap_words=photon_buckets/32u;
 static const uint photon_header_words=REG_PHOTON_META_WORDS+photon_bitmap_words;
 
 uint photon_pass_index() {
-    return uint(floor(frame.temporal.x/max(1.,float(path_settings.pool.y))));
+    return uint(floor(frame.temporal.x/max(1.,float(photon_interval()))));
 }
 // Each pass jitters a shared set of wavelength strata with one Cranley-Patterson
 // golden-ratio offset across progressive passes so correlated 4-wavelength
@@ -178,6 +178,18 @@ void photon_feedback_latch(uint table, uint out_count, uint vis_tiles, float b_r
     let r0_ndc = clamp(r_ndc, min(4.4 / h, 0.025), 0.025);
     let scale = r0_ndc * pow(1. + pass_index, -1. / 6.) / py;
     path_blockers[fb + 2u] = asuint(frame.flags.x > .5 ? scale : min(.25, scale));
+    // For any on-screen perspective hit the axial distance is at least
+    // eye distance times the cosine of the farthest corner angle.
+    float corner_cos = 1.;
+    if (frame.flags.x <= .5) {
+        [unroll] for (uint i = 0u; i < 4u; ++i) {
+            float3 origin, direction;
+            float2 corner = float2((i & 1u) ? 1. : -1., (i & 2u) ? 1. : -1.);
+            camera_ray_line(corner, frame, origin, direction);
+            corner_cos = min(corner_cos, abs(mul(float4(direction, 0.), frame.vp).w));
+        }
+    }
+    path_blockers[fb + 90u] = asuint(corner_cos);
 }
 VORK_SURFACE_OUTLINE
 void photon_feedback_pane_hit(float3 world, uint deposit_tags) {
@@ -568,7 +580,10 @@ bool photon_has_deposits_for(uint object) {
 float photon_launch_distance() { return frame.params.w; }
 // Clip w is axial eye distance for perspective and one for orthographic.
 float photon_depth(float3 position) {
-    return abs(mul(float4(position,1.),frame.vp).w);
+    let axial = abs(mul(float4(position, 1.), frame.vp).w);
+    // Secondary hits beside the camera can have finite eye distance but
+    // vanishing axial depth. Keep the projected gather disk from collapsing.
+    return max(axial, length(position - frame.eye.xyz) * asfloat(path_blockers[photon_fb() + 90u]));
 }
 float photon_radius_scale() {
     let latched=asfloat(path_blockers[photon_fb()+2u]);
@@ -622,7 +637,7 @@ void photon_deposit(uint id,uint object,float3 position,float3 flux,float3 incom
     path_blockers[at+REG_PHOTON_COUNTS]=(transmissions&255u)|((reflections&255u)<<8u)|(deposit_tags&photon_deposit_tag_mask);
     path_blockers[at+REG_PHOTON_WAVELENGTH]=asuint(wavelength);
     path_blockers[at+REG_PHOTON_SPECTRAL_FLUX]=asuint(spectral_flux);
-    // Tag the slot with its bucket; eye-pass reset thins from the final bucket
+    // Tag the slot with its bucket; post-drain finalization thins from the final bucket
     // count and links surviving photons so thinning is arrival-order independent.
     path_blockers[at+REG_PHOTON_NEXT]=bucket+1u;
 }
@@ -632,7 +647,7 @@ void photon_finalize(uint id,uint dispatch_width) {
     let meta=photon_meta();
     let fb=photon_fb();
     let count=photon_count();
-    let pass_index=uint(frame.temporal.x);
+    let pass_index=photon_pass_first_sample();
     let collect_fb=photon_pass_index()==0u;
     let seed=exposure_seed();
     let ortho=frame.flags.x>.5;
@@ -921,13 +936,18 @@ bool photon_gather(uint slot,uint object,float3 position,float3 normal,float3 sm
     state.fuzz_albedo=-1.;
     let eye_wavelength=vork_path_wavelength;
     // With no preceding surface response, integrate every wavelength at the
-    // receiver (encoded as merge_nm < 0). Otherwise evaluate at one wavelength.
+    // receiver (encoded as merge_nm < 0). With participating media, preserve
+    // all-wavelength integration only when camera-to-surface transmittance is
+    // achromatic; chromatic media fall through to exact per-wavelength prefix_weight.
+    let media_tp=has_media() ? load_vector(PathColumn.ThroughputR,slot) : float3(1.);
+    let media_achromatic=!has_media() || (media_tp.x==media_tp.y && media_tp.y==media_tp.z);
     let primary_hit=!exit_surface && eye_wavelength<=0. && depths.x==0u &&
+        media_achromatic &&
         path_pixels[column_address(PathColumn.TransparentCount,slot)]==0u &&
         (!tracks_optics() || path_pixels[column_address(PathColumn.OpticalCount,slot)]==0u);
     let merge_nm=primary_hit ? -1. : (eye_wavelength>0. ? eye_wavelength : (spectral_camera() ? prefix_wavelength(slot) : 0.));
     let spec_scale=primary_hit
-        ? weight_scale
+        ? media_tp.x*weight_scale
         : float(photon_wavelength_strata)*(eye_wavelength>0. ? throughput_x : (merge_nm>0. ? prefix_weight(slot).x*weight_scale : 0.));
     float3 spectral_sum=0.;
     float3 rgb_sum=0.;
@@ -1347,9 +1367,9 @@ bool photon_source(uint id,out float3 origin,out float3 direction,out float3 pow
     let source_id=bundled ? (id>>photon_spectral_bundle_shift) : id;
     let source_ids=bundled ? max(1u,active_ids>>photon_spectral_bundle_shift) : active_ids;
     let pass_idx=photon_pass_index();
-    let total_passes=max(1u,uint(ceil(frame.temporal.y/max(1.,float(path_settings.pool.y)))));
+    let total_passes=max(1u,uint(ceil(frame.temporal.y/max(1.,float(photon_interval())))));
     let base_seed=pixel_hash(exposure_seed() ^ 0xa4b73291u);
-    uint pass_seed=pixel_hash(exposure_seed() ^ 0xa4b73291u ^ pixel_hash(uint(frame.temporal.x)+17u));
+    uint pass_seed=pixel_hash(exposure_seed() ^ 0xa4b73291u ^ pixel_hash(photon_pass_first_sample()+17u));
     uint rng=pixel_hash(source_id ^ pass_seed);
     let lamps=uint(frame_light_count(frame));
     let aperture=frame.photon_aperture;

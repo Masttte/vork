@@ -1428,7 +1428,10 @@ pub(super) fn expand(assembly: &mut Assembly, options: &serde_json::Map<String, 
         assembly.part.steps.push(assembly.resource("fine_velocity"));
 
         // 3b. Forward pass of fine MC-MacCormack advection in pre-synthesized fine_velocity.
-        let mut fine_adv_src = sparse_source(include_str!("../programs/fine_advect.slang"), fine_tile_lanes);
+        let mut fine_adv_src = sparse_source(concat!(
+            include_str!("../programs/fine_scalar.slang"),
+            include_str!("../programs/fine_advect.slang"),
+        ), fine_tile_lanes);
         if fine_dims.iter().all(|n| n % 8 == 0) {
             fine_adv_src = format!("#define SPARSE_COMPLETE_TILES\n{fine_adv_src}");
         }
@@ -1436,6 +1439,7 @@ pub(super) fn expand(assembly: &mut Assembly, options: &serde_json::Map<String, 
             fine_adv_src = format!("#define SMOKE_COLLIDERS\n{fine_adv_src}");
         }
         let mut fine_adv_inputs = json!({
+            "closed_faces": closed_faces,
             "cell": cell,
             "origin": domain.origin,
             "required": {"buffer": assembly.resource("fine_required")},
@@ -1463,7 +1467,10 @@ pub(super) fn expand(assembly: &mut Assembly, options: &serde_json::Map<String, 
         assembly.part.steps.push(assembly.resource("fine_advect"));
 
         // 3b. Fine MC-MacCormack error correction with Selle et al. (2008) extrema revert.
-        let mut fine_corr_src = sparse_source(include_str!("../programs/fine_advect_correct.slang"), fine_tile_lanes);
+        let mut fine_corr_src = sparse_source(concat!(
+            include_str!("../programs/fine_scalar.slang"),
+            include_str!("../programs/fine_advect_correct.slang"),
+        ), fine_tile_lanes);
         if fine_dims.iter().all(|n| n % 8 == 0) {
             fine_corr_src = format!("#define SPARSE_COMPLETE_TILES\n{fine_corr_src}");
         }
@@ -1471,6 +1478,7 @@ pub(super) fn expand(assembly: &mut Assembly, options: &serde_json::Map<String, 
             fine_corr_src = format!("#define SMOKE_COLLIDERS\n{fine_corr_src}");
         }
         let mut fine_corr_inputs = json!({
+            "closed_faces": closed_faces,
             "cell": cell,
             "origin": domain.origin,
             "required": {"buffer": assembly.resource("fine_required")},

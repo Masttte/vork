@@ -35,6 +35,7 @@ const SHARED_EXECUTOR_FILES: &[&str] = &[
     "src/values.rs",
     "src/passes/deform.rs",
     "shaders/deform.slang",
+    "shaders/geometry_scale.slang",
     "src/buffers/triangles.rs",
     "src/targets.rs",
     "src/rt.rs",

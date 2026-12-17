@@ -15,6 +15,14 @@ from shader_compiler import preparation_identity
 from release_inventory import stage_library_inputs
 from release_shader_scenes import release_shader_scenes
 
+def reusable(entry):
+    # A program receipt hit bypasses reflection and origin-specific input
+    # proofs. Regenerate these records so a warm release ships the cold inventory.
+    name = entry.name.removesuffix('.xz')
+    return PORTABLE_ENTRY.fullmatch(name) and not name.endswith(
+        ('.slang-program-v2.entry', '.slang-closed-input-v1.entry'))
+
+
 p = argparse.ArgumentParser(description=__doc__)
 p.add_argument('--binary', type=Path, required=True)
 p.add_argument('--output', type=Path, required=True)
@@ -55,22 +63,16 @@ with tempfile.TemporaryDirectory(prefix='vork-release-shaders-') as temporary:
     staged = temporary / 'bin'
     staged.mkdir()
 
-    def link(source, target):
-        try:
-            os.link(source, target)
-        except OSError:
-            shutil.copy2(source, target)
-
     executable = staged / binary.name
-    link(binary, executable)
+    shutil.copy2(binary, executable)
     for name in ('vork-slang-filesystem', 'vork-slang-filesystem.exe'):
         if (binary.parent / name).is_file():
-            link(binary.parent / name, staged / name)
+            shutil.copy2(binary.parent / name, staged / name)
     for name in ('slang', 'oidn'):
         if (binary.parent / name).is_dir():
-            shutil.copytree(binary.parent / name, staged / name, copy_function=link)
+            shutil.copytree(binary.parent / name, staged / name)
     for library in binary.parent.glob('*.dll'):
-        link(library, staged / library.name)
+        shutil.copy2(library, staged / library.name)
     try:
         stage_library_inputs(executable, root, staged)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
@@ -88,12 +90,12 @@ with tempfile.TemporaryDirectory(prefix='vork-release-shaders-') as temporary:
     # them from captured MSL. Stage only the portable entries it can reuse.
     for source in sources:
         for entry in source.glob('*.entry.xz'):
-            if PORTABLE_ENTRY.fullmatch(entry.name.removesuffix('.xz')):
+            if reusable(entry):
                 target = assets / entry.name
                 if target.exists():
                     target.unlink()
                 try:
-                    link(entry, target)
+                    shutil.copy2(entry, target)
                 except FileNotFoundError:
                     pass  # Concurrent eviction is an ordinary cache miss.
     started = time.monotonic()
@@ -111,7 +113,7 @@ with tempfile.TemporaryDirectory(prefix='vork-release-shaders-') as temporary:
               f'{sum(entry.stat().st_size for entry in libraries)} packed bytes', flush=True)
     if a.cache:
         for entry in a.output.glob('*.entry.xz'):
-            if not PORTABLE_ENTRY.fullmatch(entry.name.removesuffix('.xz')):
+            if not reusable(entry):
                 continue
             with tempfile.NamedTemporaryFile(dir=a.cache, delete=False) as file:
                 staged = Path(file.name)
@@ -119,7 +121,7 @@ with tempfile.TemporaryDirectory(prefix='vork-release-shaders-') as temporary:
                     shutil.copyfileobj(source, file)
             os.replace(staged, a.cache / entry.name)
         # Old compiler namespaces share a bounded build-only inventory. Staged
-        # readers own hardlinks/copies, so removing an old name cannot hurt them.
+        # readers own copies, so removing an old name cannot hurt them.
         entries = []
         for entry in a.cache.parent.glob('*/*.entry.xz'):
             if ENTRY.fullmatch(entry.name.removesuffix('.xz')):

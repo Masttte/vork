@@ -1,5 +1,6 @@
 import loop_bound;
 import vork_constants;
+import geometry_scale;
 // Retained stackless exit trees. Clients provide storage and current vertices;
 // topology, bounds traversal and outward triangle acceptance are shared.
 interface IExitGeometry {
@@ -18,7 +19,7 @@ MeshExit mesh_exit<G:IExitGeometry>(G geometry,uint count,float3 p,float3 d,floa
         if (geometry.bounded()) {
             let raw_lo=asfloat(low.xyz);let raw_hi=asfloat(high.xyz);
             // Triangle edge tolerance also expands the conservative bounds.
-            let extent=raw_hi-raw_lo;let scale=max(abs(extent.x),max(abs(extent.y),abs(extent.z)));
+            let extent=raw_hi-raw_lo;let scale=geometry_component_scale(extent);
             let padding=edge==0. || scale==0. ? 0. : (2.*edge*scale)*length(extent/scale);
             let lo=raw_lo-padding;let hi=raw_hi+padding;
             var near=0.;var far=hit.distance;
@@ -40,8 +41,8 @@ MeshExit mesh_exit<G:IExitGeometry>(G geometry,uint count,float3 p,float3 d,floa
         // Normalize coordinates and direction before cross products: neither
         // underflow on small geometry nor overflow on large geometry is parallelism.
         let magnitude=max(abs(va),max(abs(vb),abs(vc)));
-        let scale=max(magnitude.x,max(magnitude.y,magnitude.z));
-        let speed=max(abs(d.x),max(abs(d.y),abs(d.z)));
+        let scale=geometry_component_scale(magnitude);
+        let speed=geometry_component_scale(d);
         if (scale==0. || speed==0.) {continue;}
         let a=va/scale;let e1=vb/scale-a;let e2=vc/scale-a;let direction=d/speed;
         let q=cross(direction,e2);let determinant=dot(e1,q);

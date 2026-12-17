@@ -5,6 +5,7 @@
 struct Inputs {
     float3 cell = float3(1.);
     float3 origin = float3(0.);
+    uint closed_faces;
 };
 
 #define SPARSE_GROUP_TRAVERSAL
@@ -15,6 +16,7 @@ groupshared uint oldHaloPages[8];
 
 struct FineCorrectDomain {
     int3 fineDims;
+    uint closedFaces;
     int3 coarseDims;
     float3 fineCell;
     int3 haloOrigin;
@@ -106,7 +108,7 @@ struct FineCorrectDomain {
 
     float3 old_scalar(int3 p) {
         if (in_halo(p)) return oldScalarHalo[halo_index(p)];
-        uint j = old_index(p);
+        uint j = old_index(fine_scalar_cell(p, fineDims, closedFaces));
         if (j == 0xffffffffu) return float3(0.);
         return float3(fine_d_load(j), fine_t_load(j), fine_fuel_load(j));
     }
@@ -151,9 +153,10 @@ struct FineCorrectDomain {
             bool dep_hit = false, fwd_hit = false;
             float3 q_dep = trace_rk2(float3(pf), u0, -ctx.dt, dep_hit);
             float3 q_fwd = trace_rk2(float3(pf), u0, ctx.dt, fwd_hit);
-            float3 max_inner = float3(fineDims - 2);
+            float3 last_cell = float3(fineDims) - 1.0;
+            float3 max_inner = last_cell - 1.0;
             if (!dep_hit && !fwd_hit
-                && all(q_dep >= 0.) && all(q_dep <= float3(fineDims - 1))
+                && all(q_dep >= 0.) && all(q_dep <= last_cell)
                 && all(q_fwd >= 0.) && all(q_fwd <= max_inner)
                 && stencil_new_active(int3(floor(q_fwd))))
             {
@@ -201,6 +204,7 @@ void compute(ComputeContext ctx, Inputs i) {
     GroupMemoryBarrierWithGroupSync();
     for (uint index = lane; index < 512u; index += 64u) {
         int3 p = haloOrigin + int3(uint3(index, index >> 3, index >> 6) & 7u);
+        p = fine_scalar_cell(p, fdims, i.closed_faces);
         float3 qh = float3(0.), oq = float3(0.);
         if (all(p >= 0) && all(p < fdims)) {
             int3 dt = (p >> 3) - baseTile;
@@ -222,6 +226,7 @@ void compute(ComputeContext ctx, Inputs i) {
     if (all(site < uint3(fdims))) {
         FineCorrectDomain dom = {
             fdims,
+            i.closed_faces,
             int3(coarse_shape_load(0)),
             0.5 * i.cell,
             haloOrigin,

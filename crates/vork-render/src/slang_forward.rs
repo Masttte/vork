@@ -162,6 +162,7 @@ pub(crate) fn vulkan_surface_stage_pipeline_label() -> String {
 pub(crate) const SHADOW_SHADING_STAGE: u32 = 12;
 
 pub(crate) const MEDIUM_INTEGRATION_STAGE: u32 = 32;
+pub(crate) const MEDIUM_CONNECTION_STAGE: u32 = 34;
 pub(crate) const MEDIUM_LIGHT_SOURCES_STAGE: u32 = 35;
 
 const BASE_SURFACE: &str = "-DVORK_BASE_SURFACE";
@@ -187,7 +188,7 @@ pub(crate) struct StagePrune {
     pub(crate) keep: fn(&mut SlangScene),
 }
 
-pub(crate) const STAGE_PRUNES: [StagePrune; 6] = [
+pub(crate) const STAGE_PRUNES: [StagePrune; 8] = [
     // Deferred spectral response: glass dispersion, pane connections, and
     // propagated flight resolve wavelengths after shading. Non-dispersive
     // curves never activate deferred_spectrum() and drop the spectral BSDF.
@@ -201,6 +202,13 @@ pub(crate) const STAGE_PRUNES: [StagePrune; 6] = [
             || scene.path_field_sources
             || scene.surface_response == SurfaceResponse::Base,
         keep: |scene| scene.path_field_sources = true },
+    // Only photon passes need transmittance-only tracking and the sun tail.
+    StagePrune { stage: MEDIUM_INTEGRATION_STAGE, define: "-DVORK_NO_MEDIUM_PHOTONS",
+        needs: |scene, _| scene.path_photons, keep: |scene| scene.path_photons = true },
+    // Medium lighting samples these emitters directly. Without either
+    // source, even the implicit grid walk can leave the lighting kernel.
+    StagePrune { stage: MEDIUM_LIGHT_SOURCES_STAGE, define: NO_FIELD_SOURCE,
+        needs: |scene, flight| flight || scene.path_field_sources, keep: |scene| scene.path_field_sources = true },
     // Lighting layers, extra denoising guides, and light groups only run when a
     // view requests those EXR passes. Pruning them keeps SURFACE_STAGE lean on
     // standard renders with zero extra plain-setup variants.
@@ -361,6 +369,7 @@ pub(crate) struct SlangScene {
     pub(crate) field_controls: bool,
     pub(crate) path_fields: bool,
     pub(crate) path_field_sources: bool,
+    pub(crate) path_photons: bool,
     pub(crate) path_aov_passes: bool,
     pub(crate) spectral: bool,
     pub(crate) dispersion_only: bool,
@@ -3883,7 +3892,7 @@ impl SlangScene {
 
     pub(crate) fn single_density_stage(&self, mode: u32) -> bool {
         crate::passes::path::stages::PathStage::of(mode).straight_medium
-            && self.medium.as_ref().is_some_and(|m| !m.world_only && !m.homogeneous && m.point_entries.len() == 1)
+            && self.medium.as_ref().is_some_and(|m| !m.world_only && m.point_entries.len() == 1)
     }
 
     /// Build the path stages from the same installed proofs and resource ABI as compute.
@@ -3920,6 +3929,17 @@ impl SlangScene {
         retained: Option<(&[crate::passes::path::StageCode], &[usize])>, direct: bool) -> anyhow::Result<Vec<crate::passes::path::StageCode>> {
         self.build_path_stage_units(target, programs, mode, flight, retained, direct, StageBuild::Code, None, None)
             .map(|units| units.into_iter().map(|unit| unit.expect("render path stage")).collect())
+    }
+
+    /// Only replace the caller. A warm probe must use the same inputs as
+    /// installation without starting a compiler on a cache miss.
+    #[cfg(any(target_os="linux", target_os="windows"))]
+    pub(crate) fn direct_density_units(&self, target: &PathTarget, programs: &programs::Programs,
+        mode: u32, flight: bool, retained: &[crate::passes::path::StageCode], installed_only: bool,
+    ) -> anyhow::Result<Vec<crate::passes::path::StageCode>> {
+        let build = if installed_only { StageBuild::Installed } else { StageBuild::Code };
+        self.build_path_stage_units(target, programs, mode, flight, Some((retained, &[0])), true, build, None, None)?
+            .into_iter().map(|unit| unit.context("missing direct density stage")).collect()
     }
 
     /// Build path stage units for a background specialization worker, stopping
@@ -3998,7 +4018,10 @@ impl SlangScene {
         let stage_variant = crate::passes::path::StageVariant::select(mode,
             self.medium.as_ref().is_some_and(|m| m.repeated_homogeneous_binding),
             self.camera.as_ref().is_some_and(|camera| camera.sensor));
-        let single_density = direct && self.single_density_stage(mode);
+        // Homogeneous stages already have a direct dispatcher. Keep its code
+        // identical whether it is required at install or promoted later.
+        let single_density = direct && self.single_density_stage(mode)
+            && self.medium.as_ref().is_some_and(|m| !m.homogeneous);
         // Only a reflecting lit closure can introduce a film response after surface evaluation.
         let no_film = requested.film && self.surface_response.no_film() && !programs.has_reflecting_lit();
         use crate::passes::path::MediumFirstOutputs;
@@ -4041,13 +4064,20 @@ impl SlangScene {
             && !direct_coverage
             && !boundary_no_programs
             && variant.is_none();
+        // Surface guides need the same Chiang response as the bounce stages.
+        let link_hair = |shell: &mut programs::Native| {
+            if row.hair {
+                shell.modules.push(("hair_lighting".into(), include_str!("../shaders/programs/hair_lighting.slang").into()));
+            }
+        };
         let (units, first_medium_unit) = if matches!(mode, SURFACE_STAGE | PHOTON_SURFACE_STAGE | PHOTON_GATHER_STAGE) {
             scene.mesh_surface_calls = true;
-            let shell = if prepared_surface {
+            let mut shell = if prepared_surface {
                 programs::callable::prepared_surface_shell()?
             } else {
                 programs::callable::empty_surface_shell()?
             };
+            link_hair(&mut shell);
             scene.programs = Some(Arc::new(shell));
             (Vec::new(), 0)
         } else if boundary_no_programs {
@@ -4058,9 +4088,7 @@ impl SlangScene {
         } else if vm_stage {
             scene.mesh_surface_calls = false;
             let mut shell = programs::callable::vm_surface_shell()?;
-            if row.hair {
-                shell.modules.push(("hair_lighting".into(), include_str!("../shaders/programs/hair_lighting.slang").into()));
-            }
+            link_hair(&mut shell);
             scene.programs = Some(Arc::new(shell));
             (Vec::new(), 0)
         } else if direct_coverage {
@@ -4088,9 +4116,7 @@ impl SlangScene {
             } else { Some(&[][..]) };
             let (mut shell,mut units)=programs.path_stages(requested, direct && mode == AUTHORED_SURFACE_STAGE, lit_direction)?;
             let first_medium_unit = units.len();
-            if row.hair {
-                shell.modules.push(("hair_lighting".into(), include_str!("../shaders/programs/hair_lighting.slang").into()));
-            }
+            link_hair(&mut shell);
             if row.medium_calls || (row.volume_sources && self.medium.as_ref().is_some_and(|m| m.volume_emitters)) {
                 medium_bounds = Some(1); // One bounded component is cached locally.
                 let payload="import vork_medium_point; public struct MediumCall { public float3 position; public float3 local_position; public uint base; public float wavelength; public MediumSample sample; };";
@@ -4290,7 +4316,9 @@ impl SlangScene {
                 // inside the VM loop causes libnvidia-gpucomp to blow up past
                 // 38 GiB / >450 s on Blackwell (issue #6466) and violates the
                 // Blackwell compute DontInline rule (issue #5865).
-                if stage_program && mode == SHADOW_SHADING_STAGE && !no_film && !vm_stage {
+                // Direct coverage embeds the blocker programs. Retaining nested
+                // DontInline calls here hangs stage 12 on NVIDIA Vulkan 595 (Xid 109).
+                if stage_program && mode == SHADOW_SHADING_STAGE && !no_film && !vm_stage && !direct_coverage {
                     transforms.driver_inline=false;
                 }
                 let compiler=vork_slang::Compiler::discover();
@@ -4322,6 +4350,13 @@ impl SlangScene {
                 }
                 if stage_program && row.photon {
                     args.push("-DVORK_PHOTON_STAGE");
+                }
+                // Use the installed scene here. The shared callable shell has
+                // no carrier bindings of its own, even for bounded media.
+                if stage_program && mode == MEDIUM_INTEGRATION_STAGE && !flight
+                    && self.medium.as_ref().is_some_and(|m| m.world_only)
+                {
+                    args.push("-DVORK_WORLD_INTERVAL_ONLY");
                 }
                 if stage_program && mode == 32 && single_density
                     && self.medium.as_ref().is_some_and(|medium| !medium.local_lights) {
@@ -4551,7 +4586,9 @@ impl SlangScene {
                 let program = self.preparation_program.as_deref().unwrap_or(main);
                 let kind = if entry.1 == "raygeneration" { "raygen" } else { entry.1 };
                 let label = format!("{program} stage-{mode} {kind}");
-                vork_slang::spirv::check_program_shape(&code.bytes, Some(&label))
+                use vork_slang::spirv::RaygenQualification;
+                let qualification = if check { RaygenQualification::ReportMissing } else { RaygenQualification::Required };
+                vork_slang::spirv::check_program_shape(&code.bytes, Some(&label), qualification)
                     .with_context(|| format!("stage {mode} {main} {}", code.digest))?;
             }
             anyhow::Ok(code)

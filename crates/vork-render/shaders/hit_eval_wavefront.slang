@@ -52,7 +52,6 @@ static const uint REFL_PEND_FLAG_TARGET = 4u;
 
 uint hit_wf_bin_count_at(uint b) { return 3u + b; }
 uint hit_wf_bin_offset_at(uint b) { return 3u + hit_eval_config.z + b; }
-uint hit_wf_bin_cursor_at(uint b) { return 3u + 2u * hit_eval_config.z + b; }
 uint hit_wf_sorted_at(uint pos) { return 3u + 3u * hit_eval_config.z + pos; }
 uint hit_wf_pixel_head_at(uint local_pixel) { return 3u + 3u * hit_eval_config.z + hit_eval_config.y + local_pixel; }
 uint hit_wf_continue_at(uint index) { return 3u + 3u * hit_eval_config.z + hit_eval_config.y + hit_eval_config.w + index; }

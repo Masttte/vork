@@ -29,7 +29,7 @@ pub(super) struct IncrementalCache {
     unkeyed_segments: Option<vk::PipelineCache>,
     keyed_segments: Vec<vk::PipelineCache>,
     prepared_recipes: HashSet<[u8; 32]>,
-    segment_recipes: HashMap<[u8; 32], usize>,
+    segment_recipes: HashMap<[u8; 32], Vec<(bool, usize, usize)>>,
 }
 
 impl IncrementalCache {
@@ -51,10 +51,21 @@ impl IncrementalCache {
     }
 
     fn record_keyed_segment(&mut self, segment: vk::PipelineCache, recipes: &[[u8; 32]]) {
+        self.record_ranked_segment(segment, recipes, 0);
+    }
+
+    // Live captures take precedence. Disk ranks increase from newest to
+    // oldest, independently of eager, deferred or concurrent import order.
+    fn record_ranked_segment(&mut self, segment: vk::PipelineCache, recipes: &[[u8; 32]], rank: usize) {
         let index = self.keyed_segments.len();
         self.keyed_segments.push(segment);
         for &recipe in recipes {
-            self.segment_recipes.insert(recipe, index);
+            let handles = self.segment_recipes.entry(recipe).or_default();
+            let batch = recipes.len() > 1;
+            let end = handles.partition_point(|&(b, r, _)| (b, r) >= (batch, rank));
+            if end == 0 || handles[end - 1].2 != index {
+                handles.insert(end, (batch, rank, index));
+            }
         }
     }
 
@@ -63,36 +74,33 @@ impl IncrementalCache {
         prepared: vk::PipelineCache,
         recipe: Option<[u8; 32]>,
         lookup: PipelineCacheLookup,
-    ) -> [Option<vk::PipelineCache>; 3] {
-        match lookup {
-            PipelineCacheLookup::Capture => [None, None, None],
-            PipelineCacheLookup::ProbeRecorded => {
-                let Some(key) = recipe else {
-                    return [None, None, None];
-                };
-                let in_prepared = self.prepared_recipes.contains(&key).then_some(prepared);
-                let in_segment = self.segment_recipes.get(&key).map(|&index| self.keyed_segments[index]);
-                match (in_prepared, in_segment) {
-                    (Some(prepared), segment) => [Some(prepared), segment, None],
-                    (None, Some(segment)) => [Some(segment), None, None],
-                    (None, None) => [None, None, None],
-                }
-            }
-            PipelineCacheLookup::Probe => {
-                let in_prepared = recipe.is_some_and(|key| self.prepared_recipes.contains(&key));
-                let in_segment = recipe
-                    .and_then(|key| self.segment_recipes.get(&key).copied())
-                    .map(|index| self.keyed_segments[index]);
-                if in_prepared {
-                    [Some(prepared), in_segment, self.unkeyed_segments]
-                } else if let Some(segment) = in_segment {
-                    [Some(segment), Some(prepared), self.unkeyed_segments]
-                } else {
-                    [self.unkeyed_segments, Some(prepared), None]
-                }
-            }
-        }
+    ) -> impl Iterator<Item = vk::PipelineCache> + '_ {
+        // A successful import does not guarantee a hit for every recipe
+        // in a merged batch. Probe all its matching handles before compiling.
+        let indices = recipe.and_then(|key| self.segment_recipes.get(&key));
+        let recorded = recipe.is_some_and(|key| self.prepared_recipes.contains(&key));
+        // A prepared archive can silently relink from libraries even under
+        // FAIL_ON_PIPELINE_COMPILE_REQUIRED. Try exact captures first.
+        let (first, segments, next, last) = match lookup {
+            PipelineCacheLookup::Capture => (None, None, None, None),
+            PipelineCacheLookup::ProbeRecorded => (None, indices, recorded.then_some(prepared), None),
+            PipelineCacheLookup::Probe if recorded || indices.is_some() => (None, indices, Some(prepared), self.unkeyed_segments),
+            PipelineCacheLookup::Probe => (self.unkeyed_segments, None, Some(prepared), None),
+        };
+        let entries = segments.map(Vec::as_slice).unwrap_or_default();
+        // Older multi-recipe batches may themselves have lost executable
+        // links. For links keep those behind a recorded prepared archive.
+        let split = if lookup == PipelineCacheLookup::ProbeRecorded {
+            entries.partition_point(|&(batch, _, _)| batch)
+        } else { 0 };
+        let handle = |&(_, _, index): &(bool, usize, usize)| self.keyed_segments[index];
+        first.into_iter()
+            .chain(entries[split..].iter().rev().map(handle))
+            .chain(next)
+            .chain(entries[..split].iter().rev().map(handle))
+            .chain(last)
     }
+
 }
 
 type CompletedPipelineCache = (vk::PipelineCache, Option<[u8; 32]>);
@@ -266,6 +274,7 @@ impl Device {
         cache: &PipelineCache,
         data: &[u8],
         recipes: &[[u8; 32]],
+        rank: usize,
     ) -> bool {
         let device = self.raw_device();
         let info = vk::PipelineCacheCreateInfo::default().initial_data(data);
@@ -283,7 +292,7 @@ impl Device {
                 {
                     return false;
                 }
-                state.record_keyed_segment(segment.into_raw(), recipes);
+                state.record_ranked_segment(segment.into_raw(), recipes, rank);
                 return true;
             }
         }
@@ -311,7 +320,7 @@ impl Device {
             let Some(state) = state.as_ref() else {
                 return create(cache.raw, vk::PipelineCreateFlags::empty());
             };
-            for source in state.probe_sources(cache.raw, RECIPE.get(), lookup).into_iter().flatten() {
+            for source in state.probe_sources(cache.raw, RECIPE.get(), lookup) {
                 match create(source, vk::PipelineCreateFlags::FAIL_ON_PIPELINE_COMPILE_REQUIRED) {
                     Err((partial, vk::Result::PIPELINE_COMPILE_REQUIRED)) => {
                         for pipeline in partial.into_iter().filter(|pipeline| *pipeline != vk::Pipeline::null()) {
@@ -348,15 +357,15 @@ impl Device {
     /// The cache was created on this device.
     pub unsafe fn take_pipeline_cache_segment(
         &self, cache: &PipelineCache, capture: bool,
-    ) -> Result<Option<PipelineCacheSegment>, vk::Result> {
+    ) -> Result<Vec<PipelineCacheSegment>, vk::Result> {
         let finished = {
             let state = cache.incremental.read();
-            let Some(state) = state.as_ref() else { return Ok(None); };
+            let Some(state) = state.as_ref() else { return Ok(Vec::new()); };
             let mut completed = state.completed.lock();
             core::mem::take(&mut *completed)
         };
         if finished.is_empty() {
-            return Ok(None);
+            return Ok(Vec::new());
         }
         let device = self.raw_device();
         if !capture {
@@ -369,7 +378,7 @@ impl Device {
                     unkeyed.push(source);
                 }
             }
-            let mut result = Ok(None);
+            let mut result = Ok(Vec::new());
             if !keyed.is_empty() {
                 let mut state = cache.incremental.write();
                 let state = state.as_mut().expect("segment publication requires an incremental cache");
@@ -393,59 +402,47 @@ impl Device {
             }
             return result;
         }
-        let retained = Cell::new(vk::PipelineCache::null());
+        let retained = core::cell::RefCell::new(HashSet::new());
         finish_batch(finished, |finished| {
             let batch = TempPipelineCache::create(device, &vk::PipelineCacheCreateInfo::default())?;
             let empty = unsafe { device.get_pipeline_cache_data(batch.raw()) }?;
-            let mut non_empty = filter_non_empty_batch(finished, &empty, |source| unsafe {
+            let non_empty = filter_non_empty_batch(finished, &empty, |source| unsafe {
                 device.get_pipeline_cache_data(source)
             })?;
-            if non_empty.is_empty() {
-                return Ok(None);
-            }
-            // Single non-empty source: avoid vkMergePipelineCaches completely
-            // and keep the untouched handle directly for keyed lookups.
-            if non_empty.len() == 1 {
-                let (source, key, data) = non_empty.pop().unwrap();
-                let recipes: Vec<_> = key.into_iter().collect();
-                if recipes.is_empty() {
-                    self.merge_unkeyed_segments(cache, &[source])?;
-                } else {
+            let mut segments = Vec::new();
+            let mut unkeyed = Vec::new();
+            // A merge may drop executable links. Keep the original bytes and
+            // handle for every keyed creation, including simultaneous finishes.
+            for (source, key, data) in non_empty {
+                if let Some(key) = key {
                     if !cache.seeded {
                         self.merge_unkeyed_segments(cache, &[source])?;
                     }
                     let mut state = cache.incremental.write();
                     let state = state.as_mut().expect("segment publication requires an incremental cache");
-                    state.record_keyed_segment(source, &recipes);
-                    retained.set(source);
+                    state.record_keyed_segment(source, &[key]);
+                    retained.borrow_mut().insert(source);
+                    segments.push(PipelineCacheSegment { data, recipes: Vec::from([key]) });
+                } else {
+                    unkeyed.push(source);
                 }
-                return Ok(Some(PipelineCacheSegment { data, recipes }));
             }
-            let sources: Vec<_> = non_empty.iter().map(|(source, _, _)| *source).collect();
-            unsafe { device.merge_pipeline_caches(batch.raw(), &sources) }?;
-            let data = unsafe { device.get_pipeline_cache_data(batch.raw()) }?;
-            if data == empty {
-                return Ok(None);
-            }
-            let has_unkeyed = non_empty.iter().any(|(_, key, _)| key.is_none());
-            let mut recipes: Vec<_> = non_empty.iter().filter_map(|(_, key, _)| *key).collect();
-            recipes.sort_unstable();
-            recipes.dedup();
-            // Keep keyed batches as their own untouched handles so merging
-            // into a shared segment cache cannot drop RT executable links.
-            if recipes.is_empty() {
-                self.merge_unkeyed_segments(cache, &[batch.raw()])?;
-            } else {
-                if has_unkeyed || !cache.seeded {
-                    self.merge_unkeyed_segments(cache, &[batch.raw()])?;
+            if !unkeyed.is_empty() {
+                let source = if unkeyed.len() == 1 {
+                    unkeyed[0]
+                } else {
+                    unsafe { device.merge_pipeline_caches(batch.raw(), &unkeyed) }?;
+                    batch.raw()
+                };
+                self.merge_unkeyed_segments(cache, &[source])?;
+                let data = unsafe { device.get_pipeline_cache_data(source) }?;
+                if data != empty {
+                    segments.push(PipelineCacheSegment { data, recipes: Vec::new() });
                 }
-                let mut state = cache.incremental.write();
-                let state = state.as_mut().expect("segment publication requires an incremental cache");
-                state.record_keyed_segment(batch.into_raw(), &recipes);
             }
-            Ok(Some(PipelineCacheSegment { data, recipes }))
+            Ok(segments)
         }, |source| {
-            if source != retained.get() {
+            if !retained.borrow().contains(&source) {
                 unsafe { device.destroy_pipeline_cache(source, None) };
             }
         })
@@ -477,7 +474,7 @@ mod tests {
         let unkeyed = vk::PipelineCache::from_raw(2);
         let mut state = IncrementalCache::default();
         let probe = |state: &IncrementalCache, recipe, lookup| {
-            state.probe_sources(prepared, recipe, lookup).into_iter().flatten().collect::<Vec<_>>()
+            state.probe_sources(prepared, recipe, lookup).collect::<Vec<_>>()
         };
 
         assert_eq!(state.unkeyed_merge_target(prepared, false, || unreachable!()), Ok(prepared));
@@ -490,6 +487,18 @@ mod tests {
         assert_eq!(state.unkeyed_merge_target(prepared, true, || Ok(unkeyed)), Ok(unkeyed));
         assert_eq!(state.unkeyed_merge_target(prepared, true, || unreachable!()), Ok(unkeyed));
         assert_eq!(probe(&state, None, PipelineCacheLookup::Probe), [unkeyed, prepared]);
+    }
+
+    #[test]
+    fn disk_probes_follow_file_order_even_when_imports_finish_out_of_order() {
+        let mut state = IncrementalCache::default();
+        let recipe = [7; 32];
+        for rank in [1, 3, 2] {
+            state.record_ranked_segment(vk::PipelineCache::from_raw(rank as u64), &[recipe], rank);
+        }
+        state.record_keyed_segment(vk::PipelineCache::from_raw(4), &[recipe]);
+        let sources = state.probe_sources(vk::PipelineCache::null(), Some(recipe), PipelineCacheLookup::ProbeRecorded);
+        assert_eq!(sources.map(|cache| cache.as_raw()).collect::<Vec<_>>(), [4, 1, 2, 3]);
     }
 
     #[test]
@@ -512,7 +521,7 @@ mod tests {
         state.record_keyed_segment(seg_link, &[in_link]);
 
         let probe = |state: &IncrementalCache, recipe, lookup| {
-            state.probe_sources(prepared, recipe, lookup).into_iter().flatten().collect::<Vec<_>>()
+            state.probe_sources(prepared, recipe, lookup).collect::<Vec<_>>()
         };
 
         // Each keyed segment routes directly to its own untouched handle without
@@ -525,20 +534,19 @@ mod tests {
         assert_eq!(probe(&state, Some(unknown), PipelineCacheLookup::ProbeRecorded), []);
         assert_eq!(probe(&state, None, PipelineCacheLookup::ProbeRecorded), []);
 
-        // General probes prefer the prepared archive when it holds the recipe,
-        // otherwise the owning keyed segment, and fall back to unkeyed/prepared.
+        // General probes prefer exact captures, then the prepared archive.
         assert_eq!(probe(&state, Some(in_prepared), PipelineCacheLookup::Probe), [prepared, unkeyed]);
-        assert_eq!(probe(&state, Some(in_both), PipelineCacheLookup::Probe), [prepared, seg_material, unkeyed]);
+        assert_eq!(probe(&state, Some(in_both), PipelineCacheLookup::Probe), [seg_material, prepared, unkeyed]);
         assert_eq!(probe(&state, Some(in_material), PipelineCacheLookup::Probe), [seg_material, prepared, unkeyed]);
         assert_eq!(probe(&state, Some(in_link), PipelineCacheLookup::Probe), [seg_link, prepared, unkeyed]);
         assert_eq!(probe(&state, Some(unknown), PipelineCacheLookup::Probe), [unkeyed, prepared]);
         assert_eq!(probe(&state, None, PipelineCacheLookup::Probe), [unkeyed, prepared]);
         assert_eq!(probe(&state, Some(in_prepared), PipelineCacheLookup::Capture), []);
 
-        // Newer captures for an existing recipe replace the mapped handle while
-        // keeping the old handle tracked for destruction.
+        // A later import cannot hide the existing capture if the new handle misses.
         state.record_keyed_segment(seg_link_newer, &[in_link]);
-        assert_eq!(probe(&state, Some(in_link), PipelineCacheLookup::ProbeRecorded), [seg_link_newer]);
+        assert_eq!(probe(&state, Some(in_link), PipelineCacheLookup::ProbeRecorded), [seg_link_newer, seg_link]);
+        assert_eq!(probe(&state, Some(in_link), PipelineCacheLookup::Probe), [seg_link_newer, seg_link, prepared, unkeyed]);
         assert_eq!(state.keyed_segments, [seg_material, seg_link, seg_link_newer]);
     }
 
@@ -738,8 +746,8 @@ mod tests {
         }
         .expect("create ordinary cache");
         assert!(ordinary.incremental.read().is_none());
-        assert!(unsafe { device.import_pipeline_cache_segment(&ordinary, &segment, &[]) });
-        assert!(unsafe { device.import_pipeline_cache_segment(&ordinary, &segment, &[[7u8; 32]]) });
+        assert!(unsafe { device.import_pipeline_cache_segment(&ordinary, &segment, &[], 1) });
+        assert!(unsafe { device.import_pipeline_cache_segment(&ordinary, &segment, &[[7u8; 32]], 1) });
         assert!(ordinary.incremental.read().is_none());
         let exported = unsafe { device.pipeline_cache_get_data(&ordinary) }
             .expect("export ordinary cache");
@@ -753,8 +761,8 @@ mod tests {
             })
         }
         .expect("reopen exported ordinary cache");
-        assert!(unsafe { device.import_pipeline_cache_segment(&reopened, &segment, &[]) });
-        assert!(unsafe { device.import_pipeline_cache_segment(&reopened, &segment, &[[8u8; 32]]) });
+        assert!(unsafe { device.import_pipeline_cache_segment(&reopened, &segment, &[], 1) });
+        assert!(unsafe { device.import_pipeline_cache_segment(&reopened, &segment, &[[8u8; 32]], 1) });
         let reopened_exported = unsafe { device.pipeline_cache_get_data(&reopened) }
             .expect("export seeded ordinary cache");
         assert!(!reopened_exported.is_empty());
@@ -769,10 +777,10 @@ mod tests {
             }
             .expect("create seeded incremental cache");
             device.enable_pipeline_cache_segments(&seeded_inc, core::iter::empty());
-            assert!(unsafe { device.import_pipeline_cache_segment(&seeded_inc, &segment, &[]) });
+            assert!(unsafe { device.import_pipeline_cache_segment(&seeded_inc, &segment, &[], 1) });
             assert!(seeded_inc.incremental.read().as_ref().unwrap().unkeyed_segments.is_some());
             assert!(unsafe {
-                device.import_pipeline_cache_segment(&seeded_inc, &segment, &[[9u8; 32]])
+                device.import_pipeline_cache_segment(&seeded_inc, &segment, &[[9u8; 32]], 1)
             });
             assert_eq!(seeded_inc.incremental.read().as_ref().unwrap().keyed_segments.len(), 1);
             let inc_exported = unsafe { device.pipeline_cache_get_data(&seeded_inc) }

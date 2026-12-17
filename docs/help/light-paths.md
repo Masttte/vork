@@ -14,7 +14,10 @@ weighted cameras, and spectral transport, need --profile std/path for their full
 world origin/right/up/forward, focus_distance (object depth or -1).
 uv = (pixel + 0.5 + filter_offset) / film_size. Pixels are zero-based, x right,
 y down, (0,0) top-left. film_size is [width,height]. Filter offsets can put uv
-outside [0,1].
+outside [0,1]. During a downscaled frame_budget preview, the primary camera
+keeps the requested film_size and calibration aspect. Divide by the returned
+grid dimensions instead of film_size in the uv formula above. Filter offsets
+remain in grid pixels. Full-size and unbudgeted frames use the formula as written.
 `CameraRay`: world origin/direction, weight (RGB; default 1), wavelength_scale
 (default 1), t_min/t_max (metres along normalized direction; geometry visibility).
 Lens samples are independent per path; weight includes any radiometric Jacobian.

@@ -279,11 +279,7 @@ fn checked_import_identity_parity() -> Result<()> {
 fn checked_import_probe_parity() -> Result<()> {
     filesystem::isolate_worker(|| {
         let compiler = Compiler::discover();
-        let abi = Abi {
-            aov_count: 0,
-            context: Abi::spec_context(),
-            closure: openpbr_fields(),
-        };
+        let abi = Abi::openpbr(0);
         let simple = r#"
 import vork;
 import std.color;
@@ -545,11 +541,7 @@ fn checked_import_windows_paths_parity() -> Result<()> {
 fn checked_import_does_not_leak_unrelated_module_probes() -> Result<()> {
     filesystem::isolate_worker(|| {
         let compiler = Compiler::discover();
-        let abi = Abi {
-            aov_count: 0,
-            context: Abi::spec_context(),
-            closure: openpbr_fields(),
-        };
+        let abi = Abi::openpbr(0);
         let root = std::env::temp_dir().join(format!(
             "vork-checked-probe-isolation-{}",
             std::process::id()
@@ -584,11 +576,7 @@ fn checked_import_does_not_leak_unrelated_module_probes() -> Result<()> {
 fn checked_import_idprobe_and_dual_surface_parity() -> Result<()> {
     filesystem::isolate_worker(|| {
         let compiler = Compiler::discover();
-        let abi = Abi {
-            aov_count: 0,
-            context: Abi::spec_context(),
-            closure: openpbr_fields(),
-        };
+        let abi = Abi::openpbr(0);
         let closure_a = r#"
 import vork;
 import std.color;
@@ -686,11 +674,7 @@ Hair surface(ShadingContext ctx, Inputs inp) {
 fn checked_import_display_agx_verify_proof() -> Result<()> {
     filesystem::isolate_worker(|| {
         let compiler = Compiler::discover();
-        let abi = Abi {
-            aov_count: 0,
-            context: Abi::spec_context(),
-            closure: openpbr_fields(),
-        };
+        let abi = Abi::openpbr(0);
         let agx_src = crate::module_source("std/agx")
             .ok_or_else(|| anyhow::anyhow!("missing std/agx"))?;
         let origin = Path::new("std/agx.slang");
@@ -712,11 +696,7 @@ fn checked_import_display_agx_verify_proof() -> Result<()> {
 fn checked_import_subdir_modules_cover_ordinary_source_verify_proof() -> Result<()> {
     filesystem::isolate_worker(|| {
         let compiler = Compiler::discover();
-        let abi = Abi {
-            aov_count: 0,
-            context: Abi::spec_context(),
-            closure: openpbr_fields(),
-        };
+        let abi = Abi::openpbr(0);
         let prewarm_dir = Workspace::new()?;
         compiler.prewarm_surface_stdlib(&abi, &prewarm_dir.0)?;
         // Warm the worker's checked session with a root-level import of
@@ -798,11 +778,7 @@ Closure surface(ShadingContext ctx, Inputs inp) {
 #[test]
 fn checked_import_optimized_paint_and_composite_parity() -> Result<()> {
     filesystem::isolate_worker(|| {
-        let abi = Abi {
-            aov_count: 0,
-            context: Abi::spec_context(),
-            closure: openpbr_fields(),
-        };
+        let abi = Abi::openpbr(0);
         let paint_a = r#"
 struct Inputs { float cut = 0.68; };
 float4 paint(PaintContext c, Inputs i) {

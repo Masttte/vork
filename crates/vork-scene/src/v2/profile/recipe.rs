@@ -860,6 +860,18 @@ impl Profile {
     }
 }
 
+impl Settings {
+    /// Select ray visibility while retaining the request's secondary and sampling budget.
+    pub fn use_primary_rays(&mut self, secondary: &Secondary) {
+        let picks = secondary.path_picks(None);
+        self.integrator = Integrator::Path(PathIntegrator {
+            quality: picks.quality,
+            subsurface_method: picks.subsurface.transport(),
+            denoiser: self.integrator.denoiser().cloned(),
+        });
+    }
+}
+
 #[cfg(any(test, feature = "test-support"))]
 impl Settings {
     pub fn for_test_profile(name: &str, intent: RenderSettings) -> Self {

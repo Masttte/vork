@@ -125,15 +125,16 @@ void compute(ComputeContext ctx, Inputs inputs) {
         return;
     }
 
-    // Phase 1: reset scene AABB scratch (1 thread).
+    // The first six histogram words hold the scene AABB until the histogram
+    // pass overwrites them. The clock keeps its exhaustion totals across sorting.
     if (inputs.phase == 1) {
         if (gid == 0) {
-            clock_scratch_store(0, 0xffffffffu);
-            clock_scratch_store(1, 0xffffffffu);
-            clock_scratch_store(2, 0xffffffffu);
-            clock_scratch_store(3, 0u);
-            clock_scratch_store(4, 0u);
-            clock_scratch_store(5, 0u);
+            radix_hist_store(0, 0xffffffffu);
+            radix_hist_store(1, 0xffffffffu);
+            radix_hist_store(2, 0xffffffffu);
+            radix_hist_store(3, 0u);
+            radix_hist_store(4, 0u);
+            radix_hist_store(5, 0u);
         }
         return;
     }
@@ -165,12 +166,12 @@ void compute(ComputeContext ctx, Inputs inputs) {
             GroupMemoryBarrierWithGroupSync();
         }
         if (lane == 0 && keyX[0] != 0xffffffffu) {
-            clock_scratch_atomic_min(0, keyX[0]);
-            clock_scratch_atomic_min(1, keyY[0]);
-            clock_scratch_atomic_min(2, keyZ[0]);
-            clock_scratch_atomic_max(3, keyX[64]);
-            clock_scratch_atomic_max(4, keyY[64]);
-            clock_scratch_atomic_max(5, keyZ[64]);
+            radix_hist_atomic_min(0, keyX[0]);
+            radix_hist_atomic_min(1, keyY[0]);
+            radix_hist_atomic_min(2, keyZ[0]);
+            radix_hist_atomic_max(3, keyX[64]);
+            radix_hist_atomic_max(4, keyY[64]);
+            radix_hist_atomic_max(5, keyZ[64]);
         }
         return;
     }
@@ -182,12 +183,12 @@ void compute(ComputeContext ctx, Inputs inputs) {
             sorted_store(gid, 0xffffffffu);
             return;
         }
-        uint hasBounds = clock_scratch_load(0) != 0xffffffffu ? 1u : 0u;
+        uint hasBounds = radix_hist_load(0) != 0xffffffffu ? 1u : 0u;
         float3 lo = hasBounds != 0u
-            ? float3(orderedToFloat(clock_scratch_load(0)), orderedToFloat(clock_scratch_load(1)), orderedToFloat(clock_scratch_load(2)))
+            ? float3(orderedToFloat(radix_hist_load(0)), orderedToFloat(radix_hist_load(1)), orderedToFloat(radix_hist_load(2)))
             : float3(0.);
         float3 hi = hasBounds != 0u
-            ? float3(orderedToFloat(clock_scratch_load(3)), orderedToFloat(clock_scratch_load(4)), orderedToFloat(clock_scratch_load(5)))
+            ? float3(orderedToFloat(radix_hist_load(3)), orderedToFloat(radix_hist_load(4)), orderedToFloat(radix_hist_load(5)))
             : float3(1.);
         float3 span = max(hi - lo, float3(1e-6));
         float3 c = centre(gid);

@@ -269,6 +269,32 @@ fn shutter_refits_retain_rebuild_demand_for_the_next_exposure() {
     }
 }
 
+#[test]
+fn presence_follows_each_instance_mask() {
+    let (camera, shadow) = (constants::RAY_CAMERA, constants::RAY_SHADOW);
+    // Object 0 draws one full row; object 1 adds a shadow-only row, which alone
+    // enters its private walk hierarchy; object 2 is not traced.
+    let (mut scene, mut walk) = (Vec::new(), Vec::new());
+    for (object, mask) in [(0, 255), (1, 255), (1, shadow), (1, shadow), (2, 0)] { add_traced_mask(&mut scene, object, mask); }
+    add_traced_mask(&mut walk, 1, shadow);
+    let presence = Presence { scene: &scene, walk: &walk };
+    assert_eq!(presence.changed(0, 0, camera), [true, false]);
+    assert_eq!(presence.changed(0, camera, 0), [true, false]);
+    assert_eq!(presence.changed(0, camera, camera | shadow), [false; 2], "a mask change refits");
+    // Gaining shadow visibility brings object 1's shadow-only row into both
+    // hierarchies, although its full row is present before and after.
+    assert_eq!(presence.changed(1, camera, camera | shadow), [true, true]);
+    assert_eq!(presence.changed(1, camera, camera | (1 << 8)), [false; 2], "non-ray flags never build");
+    assert_eq!(presence.changed(2, 0, camera), [false; 2], "untraced objects never force a build");
+    assert_eq!(presence.changed(3, 0, camera), [false; 2]);
+    // Masks are distinct per object; a fifth makes any ray-bit change build.
+    let mut many = Vec::new();
+    for mask in [1, 2, 4, 8, 16] { add_traced_mask(&mut many, 0, mask); }
+    let saturated = Presence { scene: &many, walk: &[] };
+    assert_eq!(saturated.changed(0, camera, camera | shadow), [true, false]);
+    assert_eq!(saturated.changed(0, camera, camera | (1 << 8)), [false; 2]);
+}
+
 // Query hits cannot distinguish a valid refit from a rebuild. Inspect the
 // native descriptors actually recorded through wgpu-core on the no-op backend.
 struct ModeOracle {

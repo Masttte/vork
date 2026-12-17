@@ -356,10 +356,6 @@ void thin_sheet_resolve(uint slot, uint conn_lg) {
     uint rng = 0u;
     float3 throughput_p = float3(0.);
     float connection_limit_p = 0.;
-    bool has_p_prep = false;
-    Closure c_p = {};
-    float3 smooth_p = float3(0.), face_p = float3(0.);
-    TransportPreparation prep_p = {};
 
     // Mode Q persistent fields
     uint prev_state = 0u, prev_depth = 0u, groups_p = 0u;
@@ -564,9 +560,10 @@ void thin_sheet_resolve(uint slot, uint conn_lg) {
         float3 axis_q1 = float3(0.);
         float dist_q1 = REG_FP32_MAX;
         ThinSheetProbe q1 = {};
-        ThinSheetProbe q2 = {};
         Closure c_q1 = {};
-        Closure c_q2 = {};
+        float3 f_first = float3(1.), f_last = float3(0.);
+        float3 last_prefix = float3(0.);
+        float p_w1 = 0., p_w_last = 0.;
         ThinSheetLightEval le = {};
         float3 vis_prefix = float3(0.);
         bool p_ready = false;
@@ -673,11 +670,11 @@ void thin_sheet_resolve(uint slot, uint conn_lg) {
                 if (!pr.found) break;
                 active_events &= objects[pr.object].metadata.y;
                 if (active_events == 0u) break;
-                q1 = pr;
-                c_q1 = probe_c;
                 if (!is_k2) {
                     eval_end_light = true;
                 } else {
+                    q1 = pr;
+                    c_q1 = probe_c;
                     let err_q1 = surface_position_error(q1.object, q1.world);
                     let o_q1_trans = surface_ray_origin(q1.world, err_q1, q1.face, -q1.face);
                     if (is_directional) {
@@ -725,8 +722,6 @@ void thin_sheet_resolve(uint slot, uint conn_lg) {
                 state = 7u;
             } else if (state == 7u) {
                 if (!pr.found) break;
-                q2 = pr;
-                c_q2 = probe_c;
                 eval_end_light = true;
             } else {
                 // state == 4u: final shadow visibility from Q1 (k=1) or Q2 (k=2) to light.
@@ -744,16 +739,15 @@ void thin_sheet_resolve(uint slot, uint conn_lg) {
                 let uv1 = float2(path_random(rng), path_random(rng));
                 omega_1 = thin_sheet_sample_dir(prop1, axis_p, uv1, p_s1);
                 if (!(p_s1 > 0.)) break;
-                if (!has_p_prep) {
-                    c_p = thin_sheet_unpack_closure(at, smooth_p, face_p);
-                    prep_p = transport_prepare<Unspecialized>(c_p, view_p, true, smooth_p, face_p);
-                    has_p_prep = true;
-                }
+                // Hemisphere tests use only the receiver normals and thin-wall flag.
+                // Keep the full BSDF out of the probe loop and its ray queries.
+                float3 smooth_p, face_p;
+                let receiver = thin_sheet_unpack_closure(at, smooth_p, face_p);
                 active_events = 0u;
                 let cand_events = is_k2 ? k2_events_p : sheet_events_p;
-                if ((cand_events & REG_RAY_DIFFUSE) != 0u && path_event_hemisphere(c_p, REG_RAY_DIFFUSE, omega_1, face_p, prep_p.smooth_normal))
+                if ((cand_events & REG_RAY_DIFFUSE) != 0u && path_event_hemisphere(receiver, REG_RAY_DIFFUSE, omega_1, face_p, smooth_p))
                     active_events |= REG_RAY_DIFFUSE;
-                if ((cand_events & REG_RAY_SPECULAR) != 0u && path_event_hemisphere(c_p, REG_RAY_SPECULAR, omega_1, face_p, prep_p.smooth_normal))
+                if ((cand_events & REG_RAY_SPECULAR) != 0u && path_event_hemisphere(receiver, REG_RAY_SPECULAR, omega_1, face_p, smooth_p))
                     active_events |= REG_RAY_SPECULAR;
                 if (active_events == 0u) break;
                 let err_p = surface_position_error(object_p, world_p);
@@ -768,10 +762,9 @@ void thin_sheet_resolve(uint slot, uint conn_lg) {
             }
 
             if (eval_end_light) {
-                let eq_obj = is_k2 ? q2.object : q1.object;
-                let eq_world = is_k2 ? q2.world : q1.world;
-                let eq_face = is_k2 ? q2.face : q1.face;
-                let eq_smooth = is_k2 ? q2.smooth_n : q1.smooth_n;
+                let eq_obj = pr.object;
+                let eq_world = pr.world;
+                let eq_face = pr.face;
                 let eq_groups = objects[eq_obj].metadata.x;
                 if (!light_receives(visible, lamp_links, eq_groups)) break;
                 le = thin_sheet_eval_light(
@@ -779,7 +772,7 @@ void thin_sheet_resolve(uint slot, uint conn_lg) {
                     world_p, axis_p, dist_p, endpoint, density_p, power_p,
                     eq_world, eq_groups);
                 if (!le.valid || !any(le.power_q > float3(0.))) break;
-                if (!path_event_hemisphere(is_k2 ? c_q2 : c_q1, REG_RAY_TRANSMISSION, le.axis_q, eq_face, eq_smooth)) break;
+                if (!path_event_hemisphere(probe_c, REG_RAY_TRANSMISSION, le.axis_q, eq_face, pr.smooth_n)) break;
                 let err_eq = surface_position_error(eq_obj, eq_world);
                 let o_eq_shadow = surface_ray_origin(eq_world, err_eq, eq_face, -eq_face);
                 p_orig = o_eq_shadow;
@@ -791,39 +784,44 @@ void thin_sheet_resolve(uint slot, uint conn_lg) {
                 p_want_c = false;
                 state = 4u;
             }
+
+            // Once the outgoing direction is known, carry just the response
+            // and density through the next query. Only the first sheet of a
+            // pair has to wait for a separate direction proposal (state 5).
+            if (state == 7u || eval_end_light) {
+                let sheet = eval_end_light ? pr : q1;
+                let cw = eval_end_light ? probe_c : c_q1;
+                let vw = eval_end_light && is_k2 ? -omega_2 : -omega_1;
+                let prep_w = transport_prepare<Unspecialized>(cw, vw, true, sheet.smooth_n, sheet.face);
+                let fw = transport_eval_mask(cw, vw, p_dir, REG_RAY_TRANSMISSION, prep_w) * (sheet.weight * sheet.opacity);
+                if (!any(fw > float3(0.))) break;
+                let pw = transport_pdf_mask(cw, vw, p_dir, REG_RAY_TRANSMISSION, prep_w);
+                if (eval_end_light) {
+                    last_prefix = sheet.prefix_transmittance;
+                    f_last = fw;
+                    p_w_last = pw;
+                } else {
+                    if (!(pw > 0.)) break;
+                    f_first = fw;
+                    p_w1 = pw;
+                }
+            }
         }
 
         if (is_mode_p) {
             if (!p_ready) continue;
-            // Evaluate transmission BSDF at Q1 (and Q2 if k=2) in one loop.
-            float3 f_chain = q1.prefix_transmittance * vis_prefix * (is_k2 ? q2.prefix_transmittance : float3(1.));
-            float p_w1 = 0., p_w_last = 0.;
-            let sheet_count = is_k2 ? 2u : 1u;
-            [loop]
-            for (uint wi = 0u; wi < sheet_count; ++wi) {
-                let cw = wi == 0u ? c_q1 : c_q2;
-                let vw = wi == 0u ? -omega_1 : -omega_2;
-                let dw = wi == 0u ? (is_k2 ? omega_2 : le.axis_q) : le.axis_q;
-                let sm = wi == 0u ? q1.smooth_n : q2.smooth_n;
-                let fc = wi == 0u ? q1.face : q2.face;
-                let sc = wi == 0u ? (q1.weight * q1.opacity) : (q2.weight * q2.opacity);
-                let prep_w = transport_prepare<Unspecialized>(cw, vw, true, sm, fc);
-                let fw = transport_eval_mask(cw, vw, dw, REG_RAY_TRANSMISSION, prep_w) * sc;
-                let pw = transport_pdf_mask(cw, vw, dw, REG_RAY_TRANSMISSION, prep_w);
-                if (!any(fw > float3(0.)) || (wi == 0u && is_k2 && !(pw > 0.))) {
-                    f_chain = float3(0.);
-                    break;
-                }
-                f_chain *= fw;
-                if (wi == 0u) p_w1 = pw;
-                p_w_last = pw;
-            }
+            float3 f_chain = (is_k2 ? q1.prefix_transmittance : last_prefix) * vis_prefix;
+            if (is_k2) { f_chain *= last_prefix; f_chain *= f_first; }
+            f_chain *= f_last;
             if (!any(f_chain > float3(0.))) continue;
 
             let p_s = is_k2 ? (p_s1 * p_s2) : p_s1;
             let h2 = is_delta ? p_s : le.pdf_shape_p * le.g_ratio * p_s;
             let common = f_chain * le.power_q / (p_s * probability);
             let env_cont_events = is_k2 ? env_q2_cont_events : env_q1_cont_events;
+            float3 smooth_p, face_p;
+            let c_p = thin_sheet_unpack_closure(at, smooth_p, face_p);
+            let prep_p = transport_prepare<Unspecialized>(c_p, view_p, true, smooth_p, face_p);
             float3 sheet_contrib = float3(0.);
             [loop]
             for (uint k = 0u; k < 2u; ++k) {

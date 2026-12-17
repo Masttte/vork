@@ -388,7 +388,8 @@ fn presentation(code: &str) -> Presentation {
         | "clay_custom_materials"
         | "open_solid_transmission"
         | "output_leftovers" => Presentation::LineOnly,
-        "raster_approximation"
+        "budget_camera_rays"
+        | "raster_approximation"
         | "openpbr_approximation"
         | "medium_majorant_loose"
         | "medium_tracking_work"

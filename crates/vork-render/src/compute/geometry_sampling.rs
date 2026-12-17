@@ -756,7 +756,7 @@ impl Inputs {
                     "canonical displacement on node {:?} requires one material; split the node into separately named geometry objects",
                     nodes[root.node].node.name
                 );
-                let mesh = displacement::Mesh::new(r, &canonical, attribute_names, true)?;
+                let mesh = displacement::Mesh::new(r, &canonical, attribute_names, displacement::Motion::Clock)?;
                 let input = if native && !displacement_first {
                     &output
                 } else {
@@ -952,7 +952,7 @@ impl Inputs {
                     }),
                 native,
                 normals,
-                timed_displacement: draw.displacement.as_ref().is_some_and(|mesh| mesh.timed),
+                timed_displacement: draw.displacement.as_ref().is_some_and(|mesh| mesh.motion != displacement::Motion::Static),
                 displacement: displaced,
                 displacement_first,
                 source,

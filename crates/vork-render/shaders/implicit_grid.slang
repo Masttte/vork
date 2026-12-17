@@ -3,6 +3,8 @@
 import implicit_cell;
 import vork_constants;
 
+#include "implicit_unroll.slang"
+
 interface IImplicitGrid {
     uint3 dimensions();
     float value(uint3 vertex);
@@ -86,7 +88,7 @@ bool implicit_negative_boundary<G:IImplicitGrid>(G grid,float threshold,int3 cel
         let incident=lower+int3(x,y,z);
         if(any(incident<int3(-1)) || any(incident>=int3(dims))) continue;
         ImplicitCell values;float magnitude=abs(threshold),minimum=REG_FP32_MAX;
-        for(uint corner=0u;corner<8u;corner++) {
+        IMPLICIT_METAL_UNROLL for(uint corner=0u;corner<8u;corner++) {
             float f=grid.value(uint3(clamp(incident+int3(corner&1u,(corner>>1u)&1u,corner>>2u),int3(0),int3(dims)-1)));
             if(!isfinite(f)) {valid=false;return false;}
             values.values[corner]=f;magnitude=max(magnitude,abs(f));minimum=min(minimum,f);
@@ -94,7 +96,7 @@ bool implicit_negative_boundary<G:IImplicitGrid>(G grid,float threshold,int3 cel
         // Continue loading after admission: all incident samples must be finite,
         // exactly as with the original preloaded union, including other cells.
         if(admitted || minimum>=threshold || magnitude==0.) continue;
-        for(uint corner=0u;corner<8u;corner++) values.values[corner]=values.values[corner]/magnitude-threshold/magnitude;
+        IMPLICIT_METAL_UNROLL for(uint corner=0u;corner<8u;corner++) values.values[corner]=values.values[corner]/magnitude-threshold/magnitude;
         let local=p+float3(cell-incident);
         if(implicit_value(values,local)<0. || implicit_cell_negative_near(values,local)) admitted=true;
     }
@@ -120,17 +122,22 @@ float implicit_boundary_value<G:IImplicitGrid>(G grid,float threshold,float3 p) 
  uint3 dims=grid.dimensions();float3 q=clamp((p+1.)*.5*float3(dims)-.5,0.,float3(dims-1u));
  uint3 c=min(uint3(floor(q)),dims-2u);float3 t=q-float3(c);
  float f[8];float magnitude=abs(threshold);
- for(uint k=0;k<8;k++) {f[k]=grid.value(c+uint3(k&1u,(k>>1u)&1u,k>>2u));magnitude=max(magnitude,abs(f[k]));}
+ IMPLICIT_METAL_UNROLL for(uint k=0;k<8;k++) {f[k]=grid.value(c+uint3(k&1u,(k>>1u)&1u,k>>2u));magnitude=max(magnitude,abs(f[k]));}
  float sum=0.;
- if(magnitude>0.) for(uint k=0;k<8;k++) {
-  float3 w=lerp(1.-t,t,float3(k&1u,(k>>1u)&1u,k>>2u));sum+=(f[k]/magnitude-threshold/magnitude)*w.x*w.y*w.z;
+ if(magnitude>0.) {
+  IMPLICIT_METAL_UNROLL for(uint k=0;k<8;k++) {
+   float3 w=lerp(1.-t,t,float3(k&1u,(k>>1u)&1u,k>>2u));sum+=(f[k]/magnitude-threshold/magnitude)*w.x*w.y*w.z;
+  }
  }
  return sum;
 }
 
 // Grid samples are cell centres in local [-1,1]^3. Direction is NOT normalized: retaining
 // the caller's parameterization preserves world ray distances under affine TRS.
-ImplicitGridHit implicit_grid_hit<G:IImplicitGrid>(G grid,float threshold,
+// Apple M1/M2-family GPUs compile this march as a call, never inlined: their
+// compiler miscompiles it inlined into the scene kernels (#6664, vork-slang
+// metal_source::for_architecture).
+ImplicitGridHit vork_device_call_implicit_grid_hit<G:IImplicitGrid>(G grid,float threshold,
     float3 origin,float3 direction,float minimum,float maximum,bool strictly_positive=false) {
     ImplicitGridHit hit={false,true,false,false,0u,maximum,float3(0.),uint3(0u)};
     uint3 dims=grid.dimensions();
@@ -198,7 +205,7 @@ ImplicitGridHit implicit_grid_hit<G:IImplicitGrid>(G grid,float threshold,
         ImplicitCell values;
         float magnitude=abs(threshold);
         float low_value=REG_FP32_MAX,high_value=-REG_FP32_MAX;
-        [unroll] for(uint i=0u;i<8u;i++) {
+        IMPLICIT_UNROLL for(uint i=0u;i<8u;i++) {
             float v=grid.value(uint3(clamp(cell+int3(i&1u,(i>>1u)&1u,(i>>2u)&1u),int3(0),int3(dims)-1)));
             if(!isfinite(v)) {hit.valid=false;return hit;}
             values.values[i]=v;magnitude=max(magnitude,abs(v));
@@ -207,7 +214,7 @@ ImplicitGridHit implicit_grid_hit<G:IImplicitGrid>(G grid,float threshold,
         // Scale before subtracting: two finite opposite extrema must not
         // overflow the threshold subtraction or the polynomial coefficients.
         if(magnitude>0. && low_value<=threshold && high_value>=threshold) {
-            [unroll] for(uint i=0u;i<8u;i++) values.values[i]=values.values[i]/magnitude-threshold/magnitude;
+            IMPLICIT_UNROLL for(uint i=0u;i<8u;i++) values.values[i]=values.values[i]/magnitude-threshold/magnitude;
             float3 a=clamp((origin+near*direction+1.)*scale-.5-float3(cell),0.,1.);
             float3 b=clamp((origin+end*direction+1.)*scale-.5-float3(cell),0.,1.);
             // DDA crossing identities retain exact local faces without

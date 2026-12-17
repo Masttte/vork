@@ -216,10 +216,7 @@ impl Compiler {
         // Standard modules share the canonical context and closure in every stage.
         write_modules(
             &work,
-            &Abi { aov_count: 0,
-                context: Abi::spec_context(),
-                closure: openpbr_fields(),
-            },
+            &Abi::openpbr(0),
             source,
         )?;
         if let Some(module) = &self.callback_module {
@@ -257,7 +254,7 @@ impl Compiler {
             let _event = progress::announce("compute executable miss", &origin.to_string_lossy());
             self.run(&work, &source, &includes, false).map_err(diagnostic)?
         };
-        let abi = Abi { aov_count: 0, context: Abi::spec_context(), closure: openpbr_fields() };
+        let abi = Abi::openpbr(0);
         output.wgsl.push_str("\nfn vork_decode_rest_position(words:vec3<u32>)->vec3<f32>{return bitcast<vec3<f32>>(words);}\nfn vork_decode_surface_area(word:u32)->f32{return bitcast<f32>(word);}\n");
         let module = validated_module(&output.wgsl, &abi)?;
         let [traces, reads_rest_positions, reads_surface_area] = effects::calls_intrinsics(&output.wgsl, "vork_entry", &abi,
@@ -759,7 +756,7 @@ mod tests {
         let (source, bindings) = water_program("fit", |source| source.to_owned() + "void compute(ComputeContext ctx, Inputs inputs) { fluid_fit(ctx); }\n")?;
         let origin = Path::new("duplicate.slang");
         let compiler = Compiler::discover();
-        let abi = Abi { aov_count: 0, context: Abi::spec_context(), closure: openpbr_fields() };
+        let abi = Abi::openpbr(0);
         let identity = compiler.prepare_bound_program(&abi, &source, origin, &bindings).err().context("duplicate compute accepted by identity")?;
         let probe = compiler.compile_compute(&source, origin, &bindings, 64).unwrap_err();
         for error in [identity, probe] {

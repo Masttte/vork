@@ -34,7 +34,7 @@ fn center(a:vec4<f32>, b:vec4<f32>, c:vec4<f32>, d:vec4<f32>, t:f32)->vec4<f32> 
     cones[v_off+3u]=bitcast<u32>(p.w) | select(0u,0x80000000u,capped);
     let m_off=meta_offset+id*2u;
     cones[m_off]=span;
-    cones[m_off+1u]=(step<<4u) | count;
+    cones[m_off+1u]=select(0u,(step<<4u) | count,step<count);
     if(step<count) {
         let t1=f32(step+1u)/f32(count);
         let q=select(center(a,b,c,d,t1),d,step+1u==count);
@@ -43,7 +43,10 @@ fn center(a:vec4<f32>, b:vec4<f32>, c:vec4<f32>, d:vec4<f32>, t:f32)->vec4<f32> 
             boxes[id*6u+3u+k]=max(p[k]+p.w,q[k]+q.w);
         }
     } else {
-        boxes[id*6u]=bitcast<f32>(0x7fc00000u);
-        for(var k=1u;k<6u;k++) {boxes[id*6u+k]=0.;}
+        // Keep unused slots indexed like static strand breaks.
+        for(var k=0u;k<3u;k++) {
+            boxes[id*6u+k]=p[k];
+            boxes[id*6u+3u+k]=p[k];
+        }
     }
 }

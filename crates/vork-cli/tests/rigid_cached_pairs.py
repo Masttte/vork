@@ -82,7 +82,44 @@ def run_stage(work, recipe, stage, data, inputs, output, count, configure=None):
     return values
 
 
+def check_dense_plan(work, recipe):
+    # The only awake root is in the second subgroup. Its reduction must
+    # reach both the ordinary and overflow dispatches. Then let it sleep.
+    counts = [0] * 104
+    counts[0], counts[32], counts[97] = 1, 1, 33
+    for asleep in (0, 1):
+        case = work / f"dense-{asleep}"
+        case.mkdir()
+        dispatch = run_stage(case, recipe, "dense_colour", {
+            "dense_counts": counts, "dense_dispatch": [0] * 318,
+            "dense_roots": list(range(33)), "local_active": [1] * 33,
+            "asleep": [1] * 32 + [asleep], "dense_impact": [3] * 33,
+        }, {"phase": 15, "body_count": 33}, "dense_dispatch", 318)
+        assert [dispatch[3 * slot] for slot in (0, 32, 33, 65, 72, 104, 105)] == [1 - asleep] * 7
+
+
 def check(work, recipe):
+    check_dense_plan(work, recipe)
+
+    # The first pair strikes at one end of a rotating face. Only that
+    # point has a rebound target. The second pair closes inelastically.
+    onset = run_stage(work, recipe, "prepare_contacts", {
+        "local_active": [1] * 5, "contact_count": [2, 1, 0, 0],
+        "normal": [[1, 0, 0]] * 4, "bounciness": [0, 1, 0, 0, 0],
+        "velocity": [[0, 0, 0], [0, 0, 0], [-1, 0, 0]] + [[0, 0, 0]] * 2,
+        "angular_velocity": [[0, 0, 0], [0, 0, 1]] + [[0, 0, 0]] * 3,
+        "anchor_b": [[0, 1, 0]] + [[0, 0, 0]] * 15,
+    }, {"pair_lanes": 4}, "impact_onset", 4)
+    assert onset[0] and onset[1], onset
+    onset[2] = onset[0]  # An inactive retained patch keeps its impulses.
+
+    impulses = run_stage(work, recipe, "cache_contacts", {
+        "contact_count": [2, 1, 1, 1], "impact_onset": [int(value) for value in onset], "speculative": [0, 0, 2, 1],
+        "normal_impulse": [3] * 16,
+    }, {"pair_lanes": 4}, "cached_normal_impulse", 16)
+    assert impulses[1] == 3, impulses
+    assert impulses[::4] == [0, 3, 3, 0], impulses
+
     # SAT copies the cached feature ID. Different cached rows carry different IDs.
     features = run_stage(work, recipe, "convex_axes", {
         "face_count": [1] * 5, "pose_unchanged": [1] * 5,
@@ -99,6 +136,21 @@ def check(work, recipe):
     }, {"contact_distance": 0.01, "pair_lanes": 4}, "safe_interval", 4)
     assert all(math.isclose(got, want, abs_tol=1e-6)
                for got, want in zip(intervals, [0.05, 0.05, 0.5, 0.05]))
+
+    # A solved interior row with a consumed surface shell can advance part
+    # of the tick. A separating face on another axis can certify even more.
+    partial = work / "partial"
+    partial.mkdir()
+    times = run_stage(partial, recipe, "advance_limit", {
+        "parent": list(range(5)), "local_active": [1] * 5, "local_sweeps": [1] * 5,
+        "inradius": [1] * 5, "velocity": [[0, 0, 0]] + [[-4, 0, 0]] * 4,
+        "separation": [-0.1] * 4, "normal": [[1, 0, 0]] * 4,
+        "position": [[0, 0, 0]] * 3 + [[0, 3, 0], [0, 0, 0]],
+        "rotation": [[0, 0, 0, 1]] * 5, "box_half": [[1, 1, 1]] * 5,
+        "face_count": [1, 0, 0, 1, 0], "local_normal": [[0, 1, 0]],
+    }, {"contact_distance": 0.01, "pair_lanes": 4}, "safe_interval", 4)
+    assert all(math.isclose(got, want, abs_tol=1e-6)
+               for got, want in zip(times, [0.89 / 4, 0, 0.5, 0])), times
 
     # Preparation's restitution history always uses the current cache, even
     # when the component is restarting and its patch comes from tick start.

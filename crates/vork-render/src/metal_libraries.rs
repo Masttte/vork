@@ -73,6 +73,8 @@ fn entry(
 }
 
 pub(crate) fn install() {
+    // Device-specific compiler workaround: M1/M2-family GPUs compile the field march as a call (#6664).
+    metal::DEVICE_SOURCE.get_or_init(|| vork_slang::metal_source::for_architecture);
     metal::PACKAGED_LIBRARY.get_or_init(|| |source, math_mode| {
         let catalogue = catalogue()?;
         let store = crate::disk_cache::Store::host_paths();
@@ -112,6 +114,11 @@ fn capture_with_compiler(
 pub(crate) fn capture(directory: &Path, source: &str, math_mode: wgpu::ShaderMathMode) -> anyhow::Result<()> {
     let compiler = std::env::var("VORK_PREPARE_METAL_COMPILER")?;
     capture_with_compiler(directory, source, math_mode, &compiler)?;
+    // M1/M2-family devices compile this variant instead (DEVICE_SOURCE, #6664); ship it too
+    // so their packaged-library lookup hits.
+    if let Some(variant) = vork_slang::metal_source::outlined_variant(source) {
+        capture_with_compiler(directory, &variant, math_mode, &compiler)?;
+    }
     Ok(())
 }
 

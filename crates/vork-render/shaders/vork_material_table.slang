@@ -6,6 +6,10 @@ import std_opacity;
 
 import variant;
 __exported import material_bindings;
+// Only authored programs have a coverage slot before their parameter words.
+bool material_has_coverage_program(MaterialRecord record) {
+    return material_words[record.tag.w-2u]!=~0u;
+}
 bool material_has_interior_medium(uint material) {
     return material!=~0u && (material_records[material].tag.z&REG_FLAG_INTERIOR_MEDIUM)!=0u;
 }
@@ -53,7 +57,6 @@ static uint attribute_instance_row=0u;
 #if VORK_ATTRIBUTES > 0
 // The fragment's named attribute values (material_uv fills them); taps flagged
 // REG_MATERIAL_ATTRIBUTE_FLAG read one.
-static uint material_instance_mask;
 static float4 material_attributes[VORK_ATTRIBUTES];
 static float4 material_attribute_dx[VORK_ATTRIBUTES];
 static float4 material_attribute_dy[VORK_ATTRIBUTES];
@@ -79,16 +82,26 @@ float4 read_attribute_corner(StructuredBuffer<uint> stream,uint word) {
 }
 #endif
 
+// Three masks followed by up to 32 four-word values, as in install.rs.
+uint material_instance_block(uint slot) {
+    return attribute_instance_row+(slot/32u)*(3u+32u*4u);
+}
+
+bool material_instance_present(uint slot) {
+    if (attribute_instance_row==0u) return false;
+    return (material_words[material_instance_block(slot)]&(1u<<(slot%32u)))!=0u;
+}
+
 uint4 material_instance_words(uint slot) {
     if (attribute_instance_row == 0u) return uint4(0u);
-    let at=attribute_instance_row+3u+slot*4u;
+    let at=material_instance_block(slot)+3u+(slot%32u)*4u;
     return uint4(material_words[at],material_words[at+1u],material_words[at+2u],material_words[at+3u]);
 }
 
 float4 material_instance_value(uint slot) {
     let raw=material_instance_words(slot);
-    if ((material_words[attribute_instance_row+1u]&(1u<<slot))!=0u) return float4(asint(raw));
-    if ((material_words[attribute_instance_row+2u]&(1u<<slot))!=0u) return float4(raw);
+    if ((material_words[material_instance_block(slot)+1u]&(1u<<(slot%32u)))!=0u) return float4(asint(raw));
+    if ((material_words[material_instance_block(slot)+2u]&(1u<<(slot%32u)))!=0u) return float4(raw);
     return asfloat(raw);
 }
 
@@ -109,7 +122,7 @@ float4 material_attribute_difference(float4 a,float4 b,float4 c,float4 center,fl
 // Keep sample members independent so an inlined caller can discard those it does not use.
 MaterialAttributeSample material_attribute_sample(uint slot) {
 #ifdef VORK_HIT_ATTRIBUTE_TABLE
-    if(slot<32u && attribute_instance_row!=0u && (material_words[attribute_instance_row]&(1u<<slot))!=0u) {
+    if(material_instance_present(slot)) {
         return {material_instance_value(slot),float4(0.),float4(0.)};
     }
     if(slot>=attribute_count) return {};
@@ -141,7 +154,7 @@ MaterialAttributeSample material_attribute_sample(uint slot) {
             break;
         }
     }
-    let instance=(material_instance_mask & (1u<<slot))!=0u;
+    let instance=material_instance_present(slot);
     sample.dx=instance ? float4(0.) : sample.dx;
     sample.dy=instance ? float4(0.) : sample.dy;
     return sample;
@@ -277,9 +290,8 @@ void material_instance_attributes(uint object_header) {
 #elif VORK_ATTRIBUTES > 0
     let row=material_words[object_header+REG_OBJECT_ATTRIBUTE_ROW_WORD];
     attribute_instance_row=row;
-    material_instance_mask=row==0u ? 0u : material_words[row];
     [unroll] for(uint slot=0u;slot<VORK_ATTRIBUTES;slot++) {
-        if((material_instance_mask & (1u<<slot))!=0u) {
+        if(material_instance_present(slot)) {
             material_attributes[slot]=material_instance_value(slot);
         }
     }

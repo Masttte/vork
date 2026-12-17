@@ -4,7 +4,7 @@ use super::*;
 
 /// The unit's output record contains only its reflected AOV handles.
 fn native_callable(program: &Program) -> Result<Native> {
-    let abi = Abi { aov_count: program.inputs.aov_count(), ..super::abi() };
+    let abi = vork_slang::Abi::openpbr(program.inputs.aov_count());
     native(&abi, std::slice::from_ref(program), program.capabilities.physical_hair, false)
 }
 
@@ -248,8 +248,7 @@ Closure load_lit_closure(uint slot, uint object, float3 normal, float3 tangent) 
 /// Empty `IProgram` shell for pure built-in `SURFACE_STAGE` (`shade_opaque<NoPrograms>`),
 /// keeping built-in scenes free of closure transfer unpack code and register pressure.
 pub(crate) fn empty_surface_shell() -> Result<Native> {
-    let mut abi = abi();
-    abi.aov_count = 0;
+    let abi = abi();
     let mut shell = native(&abi, &[], false, false)?;
     shell.modules.push(("surface_transfer".into(), surface_transfer_module()));
     shell.code = r#"import stream;
@@ -274,8 +273,7 @@ struct Programs : IProgram {
 /// pre-evaluated authored closures from `path_surface_transfer` with zero
 /// callable invocation (`CallShader` / `vork_metal_call`).
 pub(crate) fn prepared_surface_shell() -> Result<Native> {
-    let mut abi = abi();
-    abi.aov_count = 0;
+    let abi = abi();
     let k = abi.closure_vec4s();
     let position_limit = vork_slang::registry::SURFACE_PROOF_POSITION_LIMIT;
     let mut shell = native(&abi, &[], false, false)?;
@@ -372,8 +370,7 @@ struct Programs : IProgram {{
 /// (Closure, Blend with exact pick-replay semantics, or Hair) from bytecode
 /// stored in `material_words` without per-material GPU compilation.
 pub(crate) fn vm_surface_shell() -> Result<Native> {
-    let mut abi = abi();
-    abi.aov_count = 0;
+    let abi = abi();
     let c = abi.context_vec4s();
     let k = abi.closure_vec4s();
     let position_limit = vork_slang::registry::SURFACE_PROOF_POSITION_LIMIT;
@@ -561,8 +558,7 @@ impl Programs {
     }
 
     pub(crate) fn path_stages(&self, slots: Option<&[usize]>, direct_surface: bool, lit_reads_direction: bool) -> Result<(Native, Vec<Option<Native>>)> {
-        let mut abi = abi();
-        abi.aov_count = 0;
+        let abi = abi();
         let c = abi.context_vec4s();
         let k = abi.closure_vec4s();
         let a = abi.aov_count.max(1);
@@ -637,7 +633,7 @@ impl Programs {
         let shared_aovs = if direct_surface {
             self.compiled.iter().map(|p| p.inputs.aov_count()).max().unwrap_or(0)
         } else { 0 };
-        let shell_abi = Abi { aov_count: shared_aovs, ..abi.clone() };
+        let shell_abi = abi.with_aov_count(shared_aovs);
         let mut shell = native(&shell_abi, &[], self.physical_hair, false)?;
         if direct_surface {
             if let Some((_, src)) = shell.modules.iter_mut().find(|(name, _)| name == "vork") {
@@ -847,7 +843,7 @@ struct Programs : IProgram {{
             if !requested(units.len()) { units.push(None); continue; }
             let mut unit = native_callable(program)?;
             if program.capabilities.lobes {
-                let unit_abi = Abi { aov_count: program.inputs.aov_count(), ..super::abi() };
+                let unit_abi = vork_slang::Abi::openpbr(program.inputs.aov_count());
                 if let Some((_, src)) = unit.modules.iter_mut().find(|(name, _)| name == "vork") {
                     *src = unit_abi.pick_native_module();
                 }
@@ -940,7 +936,6 @@ import vork;
     vork_path_wavelength=vork_shading_context(a).wavelength;
     #if VORK_ATTRIBUTES > 0
     attribute_instance_row=data.request.w;
-    material_instance_mask=attribute_instance_row==0u ? 0u : material_words[attribute_instance_row];
     [ForceUnroll] for(uint i=0;i<VORK_ATTRIBUTES;++i) {{
         material_attributes[i]=data.bank[{input}+i];
         material_attribute_dx[i]=data.bank[{input}+i+VORK_ATTRIBUTES];
@@ -992,7 +987,7 @@ import vork;
                 && !program.capabilities.hair
                 && (!emission || (!program.capabilities.coat && !program.capabilities.fuzz));
             if use_emission_module {
-                let unit_abi = Abi { aov_count: program.inputs.aov_count(), ..super::abi() };
+                let unit_abi = vork_slang::Abi::openpbr(program.inputs.aov_count());
                 if let Some((_, src)) = unit.modules.iter_mut().find(|(name, _)| name == "vork") {
                     *src = unit_abi.emission_native_module();
                 }
@@ -1414,7 +1409,7 @@ HitSurface emission_footprint_point(HitTriangle triangle,uint primitive,float2 b
             unit.code = unit.code.replace("record.tag.x", "1u");
             let (ty,sample,matrix,answer) = if emission {
                 let sum = if single_lobe_emission {
-                    "emitter_mesh_first_lobe<Key>(h)"
+                    "emitter_mesh_first_lobe<Unspecialized>(h)"
                 } else {
                     "emitter_mesh_sum<Key,Programs>(h)"
                 };
@@ -1575,7 +1570,6 @@ import vork;
     attribute_surface_gradient=data.surface_gradient!=0u;
     #elif VORK_ATTRIBUTES > 0
     attribute_instance_row=data.header.z;
-    material_instance_mask=attribute_instance_row==0u ? 0u : material_words[attribute_instance_row];
     [ForceUnroll] for(uint i=0;i<VORK_ATTRIBUTES;i++) {{
         material_attributes[i]=data.attributes[i];
         material_attribute_dx[i]=data.attributes[i+VORK_ATTRIBUTES];
@@ -1901,7 +1895,7 @@ Blend surface(ShadingContext ctx, Inputs inputs) {
             Some(value.to_owned())
         });
         let material_stub = r#"module material;
-public static const uint material_words[1] = {0u};
+public StructuredBuffer<uint> material_words;
 public float4 material_image(uint slot, float2 uv, float2 ddx, float2 ddy) { return float4(1.); }
 public struct MaterialAttribute { public float4 value; public float4 dx; public float4 dy; };
 public MaterialAttribute material_attribute_sample(uint slot) { MaterialAttribute a = {}; return a; }
@@ -1970,6 +1964,7 @@ import program_emreplay;
                 ("program_trace", include_str!("../../../vork-slang/src/trace_types.slang")),
                 ("material", material_stub),
                 ("frame", frame_stub),
+                ("vork_coordinates", include_str!("../../../vork-slang/src/vork_coordinates.slang")),
                 ("vork", vork_module),
                 ("program_emreplay", program.slang.as_str()),
                 ("driver", driver.as_str()),

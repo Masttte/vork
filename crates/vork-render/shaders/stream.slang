@@ -4,6 +4,7 @@
 // position comes from clip_position(): Slang has no Invariant qualifier, and one
 // compiler evaluating one expression is what keeps the depths bit-identical.
 import vork_constants;
+import geometry_scale;
 import frame;
 // Named geometry attributes (attributes.rs): their count, defined by the compile of
 // scenes that bind materials to them; zero for the precompiled modules.
@@ -410,9 +411,9 @@ OpaqueDepth opaque_single_depth(float3 p, uint object) {
 // Coverage and dielectric entry/exit continue to use winding, not authored normals.
 // Scale first: finite but tiny/large authored vectors must not under/overflow.
 float3 finite_unit_normal(float3 normal,float3 fallback) {
-    let scale=max(abs(normal.x),max(abs(normal.y),abs(normal.z)));
+    let scale=geometry_component_scale(normal);
     if(all(isfinite(normal)) && scale>0.) {return normalize(normal/scale);}
-    let fallback_scale=max(abs(fallback.x),max(abs(fallback.y),abs(fallback.z)));
+    let fallback_scale=geometry_component_scale(fallback);
     if(all(isfinite(fallback)) && fallback_scale>0.) {return normalize(fallback/fallback_scale);}
     // A fully collapsed primitive has no face; retain a finite placeholder.
     return float3(0.,0.,1.);

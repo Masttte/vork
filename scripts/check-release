@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Install release archives and exercise the bundled tools and optional USD reader."""
 import argparse
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -12,7 +11,7 @@ import subprocess
 import tempfile
 
 from render_png import check_composed_usd_frame
-from release_platforms import archive_name
+from release_platforms import archive_name, sha256_file
 from package_native import verify_native_executables
 
 def checksum_entries(manifest, filename):
@@ -22,11 +21,6 @@ def checksum_entries(manifest, filename):
         if len(fields) == 2 and fields[1] in (filename, "*" + filename):
             entries.append(fields[0].lower())
     return entries
-
-
-def archive_digest(archive):
-    with archive.open('rb') as stream:
-        return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
 def check_take_export(binary, root, env):
@@ -119,22 +113,21 @@ with tempfile.TemporaryDirectory(prefix='vork-release-', ignore_cleanup_errors=(
         sums = mirror / 'SHA256SUMS'
         for name in (a.archive.name, reader_name):
             matches = checksum_entries(sums, name)
-            if matches != [archive_digest(mirror / name)]:
+            if matches != [sha256_file(mirror / name)]:
                 p.error(f'expected one matching SHA256SUMS entry for {name}')
     else:
         archive = root / a.archive.name
         shutil.copy2(a.archive.resolve(), archive)
-        checksums = [f'{archive_digest(archive)}  {archive.name}']
+        checksums = [f'{sha256_file(archive)}  {archive.name}']
         if usd:
             matches = checksum_entries(component.parent / 'SHA256SUMS', reader_name)
-            if matches != [archive_digest(component)]:
+            if matches != [sha256_file(component)]:
                 p.error(f'expected one matching SHA256SUMS entry for {reader_name}')
             shutil.copy2(component, root / reader_name)
             checksums.append(f'{matches[0]}  {reader_name}')
         if a.converter:
             shutil.copy2(a.converter, root / a.converter.name)
-            with (root / a.converter.name).open('rb') as stream:
-                checksums.append(f'{hashlib.file_digest(stream, "sha256").hexdigest()}  {a.converter.name}')
+            checksums.append(f'{sha256_file(root / a.converter.name)}  {a.converter.name}')
         (root / 'SHA256SUMS').write_text('\n'.join(checksums) + '\n')
     env = os.environ.copy()
     for key in ('VORK_SLANGC', 'VORK_OIDN', 'VORK_TAKE_IO'):
@@ -234,8 +227,11 @@ def Mesh "Asset" (
     from shader_bundle import package as verify_shaders
     verify_shaders(binary.resolve(), package / 'shaders', root / 'verified-shaders')
     subprocess.run([str(binary), '--version'], cwd=root, env=env, check=True)
-    compiler = package / ('slang/bin/slangc.exe' if os.name == 'nt' else 'slang/bin/slangc')
-    subprocess.run([str(compiler), '-version'], cwd=root, env=env, check=True)
+    from release_inventory import verify_slang
+    try:
+        verify_slang(package, platform, env=env)
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        p.error(str(error))
     if a.skip_render:
         print('release check: installed binary, bundled compiler and verified portable shaders; GPU rendering requires hardware acceptance')
         raise SystemExit(0)

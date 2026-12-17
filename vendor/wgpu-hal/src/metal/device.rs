@@ -1111,6 +1111,15 @@ impl super::Device {
         source: &str,
         math_mode: wgt::ShaderMathMode,
     ) -> Result<Retained<ProtocolObject<dyn MTLLibrary>>, String> {
+        let rewritten = super::DEVICE_SOURCE.get().and_then(|rewrite| {
+            let architecture = if available!(macos = 14.0, ios = 17.0, tvos = 17.0, visionos = 1.0) {
+                self.shared.device.architecture().name().to_string()
+            } else {
+                String::new()
+            };
+            rewrite(source, &architecture)
+        });
+        let source = rewritten.as_deref().unwrap_or(source);
         if let Some(library) = self.try_packaged_library(label, source, math_mode) {
             return Ok(library);
         }

@@ -32,11 +32,11 @@ struct FixedPointSeed : IPointSeed {
 // caller fills instance, object and primitive; this sets t, the curve span,
 // barycentrics (-2,parameter) or (-1,0) and gaussian_point. False skips it.
 bool procedural_candidate<let flags:uint=0u,S:IPointSeed>(inout CandidateQuery<flags> query,PathGeometry g,RayDesc clipped,
-    float3 origin,float3 direction,S seeds,inout CurveCrossingState crossings,inout DielectricHit c) {
+    float3 origin,float3 direction,S seeds,inout CurveCrossingState crossings,inout DielectricHit c,bool hardware_interval=false) {
 #ifdef VORK_NATIVE_CURVES
     uint record;
     if(curve_geometry_record<PathGeometry>(g,c.instance,record)) {
-        if(!decode_curve_candidate(g,record,query,clipped,crossings,c.primitive,c.barycentrics,c.t)) return false;
+        if(!decode_curve_candidate(g,record,query,clipped,crossings,c.primitive,c.barycentrics,c.t,hardware_interval)) return false;
     } else
 #endif
     {
@@ -45,7 +45,8 @@ bool procedural_candidate<let flags:uint=0u,S:IPointSeed>(inout CandidateQuery<f
 #else
         uint2 source;
         let seed=seeds.seed(source);
-        if(!next_point_hit(g,c.instance,c.primitive,c.object,query.CandidateObjectRayOrigin(),query.CandidateObjectRayDirection(),
+        let object_ray=candidate_object_ray(query);
+        if(!next_point_hit(g,c.instance,c.primitive,c.object,object_ray.origin,object_ray.direction,
             clipped.TMin,clipped.TMax,origin,direction,seed,source,crossings.pending,c.t)) return false;
         c.barycentrics=float2(-1.,0.);
 #endif

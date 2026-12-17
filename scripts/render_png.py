@@ -5,13 +5,13 @@ import subprocess
 import zlib
 
 
-def read_png_rgb(path, expected_size=None):
-    """Decode an 8/16-bit greyscale/RGB(A) PNG to (width, height, rgb_bytes)."""
-    data = Path(path).read_bytes()
+def _decode_png(data, expected_size=None, *, alpha):
+    """Validate a non-interlaced PNG and return tightly packed 8-bit pixels."""
     if data[:8] != b'\x89PNG\r\n\x1a\n':
         raise ValueError('invalid PNG signature')
-    pos, idat, header, ended, idat_closed = 8, b'', False, False, False
-    seen_idat, seen_palette = False, False
+    pos, idat, header, ended, idat_closed = 8, bytearray(), False, False, False
+    seen_idat = False
+    palette = transparency = None
     while pos < len(data):
         if len(data) - pos < 12:
             raise ValueError('truncated PNG chunk')
@@ -30,7 +30,7 @@ def read_png_rgb(path, expected_size=None):
             if header or n != 13:
                 raise ValueError('invalid PNG IHDR')
             w, h, depth, ctype, compression, filtering, interlace = struct.unpack('>IIBBBBB', body)
-            if not 0 < w < 2**31 or not 0 < h < 2**31 or depth not in (8, 16) or ctype not in (0, 2, 4, 6) or (compression, filtering, interlace) != (0, 0, 0):
+            if not 0 < w < 2**31 or not 0 < h < 2**31 or depth not in (8, 16) or ctype not in (0, 2, 3, 4, 6) or (ctype == 3 and depth != 8) or (compression, filtering, interlace) != (0, 0, 0):
                 raise ValueError('unsupported PNG IHDR')
             if expected_size and (w, h) != expected_size:
                 raise ValueError(f'expected PNG dimensions {expected_size}, got {(w, h)}')
@@ -38,6 +38,8 @@ def read_png_rgb(path, expected_size=None):
         elif kind == b'IDAT':
             if idat_closed:
                 raise ValueError('PNG IDAT chunks must be consecutive')
+            if ctype == 3 and palette is None:
+                raise ValueError("indexed PNG missing PLTE")
             seen_idat = True
             idat += body
         elif kind == b'IEND':
@@ -46,9 +48,18 @@ def read_png_rgb(path, expected_size=None):
             ended = True
             break
         elif kind == b'PLTE':
-            if seen_palette or seen_idat or ctype in (0, 4) or not n or n % 3 or n > 768:
+            if palette is not None or transparency is not None or seen_idat or ctype in (0, 4) or not n or n % 3 or n > 768:
                 raise ValueError('invalid PNG palette')
-            seen_palette = True
+            palette = body
+        elif kind == b'tRNS':
+            if transparency is not None or seen_idat:
+                raise ValueError('invalid PNG transparency order')
+            if ctype == 3:
+                if palette is None or not 0 < n <= len(palette) // 3:
+                    raise ValueError('invalid PNG palette transparency')
+            elif n != {0: 2, 2: 6}.get(ctype):
+                raise ValueError('invalid PNG transparency')
+            transparency = body
         elif not kind[0] & 32:
             raise ValueError('unsupported critical PNG chunk')
         if seen_idat and kind != b'IDAT':
@@ -56,7 +67,7 @@ def read_png_rgb(path, expected_size=None):
         pos += 12 + n
     if not ended:
         raise ValueError('PNG missing IEND')
-    channels = {0: 1, 2: 3, 4: 2, 6: 4}[ctype]
+    channels = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}[ctype]
     bpp = channels * depth // 8
     decoder = zlib.decompressobj()
     try:
@@ -90,24 +101,52 @@ def read_png_rgb(path, expected_size=None):
         rows.append(bytes(line))
         prev = line
     step = depth // 8
-    rgb = bytearray(w * h * 3)
-    out = 0
+    output_channels = 4 if alpha else 3
+    pixels = bytearray()
     for line in rows:
-        if channels == 3 and step == 1:
-            rgb[out:out + w * 3] = line
-            out += w * 3
+        if ctype == 2 and not alpha and depth == 8:
+            pixels.extend(line)
             continue
-        for x in range(w):
-            base = x * channels * step
-            if channels >= 3:
-                rgb[out] = line[base]
-                rgb[out + 1] = line[base + step]
-                rgb[out + 2] = line[base + 2 * step]
-            else:
-                v = line[base]
-                rgb[out] = rgb[out + 1] = rgb[out + 2] = v
-            out += 3
-    return w, h, bytes(rgb)
+        if ctype == 6 and alpha and depth == 8:
+            pixels.extend(line)
+            continue
+        row = bytearray(w * output_channels)
+        if ctype == 3:
+            for x, index in enumerate(line):
+                if index >= len(palette) // 3:
+                    raise ValueError('PNG palette index out of range')
+                offset = x * output_channels
+                row[offset:offset + 3] = palette[index * 3:index * 3 + 3]
+                if alpha:
+                    row[offset + 3] = transparency[index] if transparency and index < len(transparency) else 255
+        else:
+            for channel in range(3):
+                source = channel * step if ctype in (2, 6) else 0
+                row[channel::output_channels] = line[source::bpp]
+            if alpha:
+                if ctype in (4, 6):
+                    row[3::4] = line[bpp - step::bpp]
+                elif transparency is None:
+                    row[3::4] = b'\xff' * w
+                else:
+                    # tRNS keys use 16-bit samples even for an 8-bit image.
+                    for x in range(w):
+                        sample = line[x * bpp:(x + 1) * bpp]
+                        if depth == 8:
+                            sample = b''.join(bytes((0, value)) for value in sample)
+                        row[x * 4 + 3] = 0 if sample == transparency else 255
+        pixels.extend(row)
+    return w, h, bytes(pixels)
+
+
+def decode_png_rgba(data):
+    """Decode PNG bytes into (width, height, rgba_bytes)."""
+    return _decode_png(data, alpha=True)
+
+
+def read_png_rgb(path, expected_size=None):
+    """Decode a PNG to (width, height, rgb_bytes)."""
+    return _decode_png(Path(path).read_bytes(), expected_size, alpha=False)
 
 
 def read_png(path, expected_size=None):

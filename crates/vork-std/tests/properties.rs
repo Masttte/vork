@@ -557,6 +557,17 @@ const FONT: &str = concat!(
     "/tests/fonts/LiberationSans-Regular.ttf"
 );
 
+// Text emits f32 vectors, unlike the f64 shape builders. Short JSON decimals
+// round-trip to those words, but using them directly as f64 can reverse thin
+// triangles. Recover the original components before doing geometry in f64.
+fn text_mesh(options: Value) -> Mesh {
+    let mut m = mesh("text", options);
+    for x in m.positions.iter_mut().chain(&mut m.normals).flatten() {
+        *x = f64::from(*x as f32);
+    }
+    m
+}
+
 fn body() -> impl Strategy<Value = String> {
     "[A-Za-z0-9 .,!?&@#%()]{1,12}(\n[A-Za-z0-9 .,]{0,8}){0,2}"
 }
@@ -587,7 +598,7 @@ proptest! {
             prop_assert!(evaluate("text", &options.to_string()).is_err());
             return Ok(());
         }
-        let m = mesh("text", options);
+        let m = text_mesh(options);
         let depth = (extrude + bevel) * size;
         prop_assert!(!m.indices.is_empty() && m.indices.len().is_multiple_of(3));
         prop_assert!(m.indices.iter().all(|&i| i < m.positions.len()));
@@ -613,7 +624,7 @@ proptest! {
                 "name": "t", "body": body, "font": FONT, "size": size, "extrude": 0.1 * size,
                 "align_x": x, "align_y": y,
             });
-            mesh("text", options)
+            text_mesh(options)
         };
         let base = text("left", "top_baseline");
         let moved = text(align_x, align_y);
@@ -634,5 +645,17 @@ proptest! {
         };
         let welded = both.welded(1e-5 * size);
         prop_assert!(welded[n..].iter().all(|&root| root < n), "alignment is not a translation");
+    }
+}
+
+#[test]
+fn thin_text_caps_face_forward() {
+    let m = text_mesh(json!({
+        "name": "t", "body": "0\nww", "font": FONT, "size": 2.717032624357835,
+        "extrude": 0., "bevel_depth": 0., "bevel_resolution": 0,
+        "align_x": "center", "align_y": "center",
+    }));
+    for t in m.indices.chunks_exact(3) {
+        assert!(dot(m.face(t), m.normals[t[0]]) > 0.);
     }
 }

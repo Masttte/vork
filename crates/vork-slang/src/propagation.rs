@@ -26,7 +26,7 @@ mod tests {
     #[test]
     #[ignore = "requires pinned Slang"]
     fn authored_step_compiles() -> Result<()> {
-        let abi=Abi {aov_count:0,context:Abi::spec_context(),closure:openpbr_fields()};
+        let abi=Abi::openpbr(0);
         let source="struct Inputs {}; PropagationStep propagation(PropagationContext c,Inputs i) {PropagationStep s;s.direction=c.direction;s.distance=1.;return s;}";
         Compiler::discover().compile_propagation(&abi,source,Path::new("straight.slang"),"straight")?;
         Ok(())

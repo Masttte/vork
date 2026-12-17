@@ -151,6 +151,12 @@ pub(crate) struct Generations {
     sparse_captures: usize,
 }
 
+struct SparsePlacement {
+    offset: u64,
+    // Equal byte sizes need not mean equal channels. Evict both together.
+    layout: Vec<String>,
+}
+
 /// The sparse region at the end of the frame table. It holds the generations
 /// samples read; when they do not all fit, a sample retires the generations it
 /// does not read, so one sample's pair bounds what the binding must hold.
@@ -158,7 +164,7 @@ pub(crate) struct Generations {
 struct SparseRegion {
     /// Region offset of each resident generation's first channel. Its
     /// channels follow one another in buffer-name order.
-    resident: BTreeMap<crate::compute::ComputeTimeKey, u64>,
+    resident: BTreeMap<crate::compute::ComputeTimeKey, SparsePlacement>,
     /// Bytes in use from the region start.
     end: u64,
     /// Largest sample that failed admission, or zero when every sample fit.
@@ -191,7 +197,7 @@ impl SparseRegion {
         let mut placed = Vec::new();
         for &(key, bytes) in reads {
             if self.resident.contains_key(key) { continue; }
-            self.resident.insert(key.clone(), self.end);
+            self.resident.insert(key.clone(), SparsePlacement { offset: self.end, layout: Vec::new() });
             placed.push((key.clone(), self.end));
             self.end += bytes;
             #[cfg(test)]
@@ -272,11 +278,11 @@ The render stops at the first sample whose generations exceed it, once the gas o
 }
 
 impl Generations {
-    /// Buffers among `names` that the generation does not yet hold.
-    pub(crate) fn missing_sparse<'a>(&self, key: Option<&crate::compute::ComputeTimeKey>,
+    /// Capture only live channels absent from this generation.
+    pub(crate) fn missing_sparse<'a>(&self, live: &std::collections::BTreeSet<String>, key: Option<&crate::compute::ComputeTimeKey>,
         names: impl IntoIterator<Item = &'a String>) -> std::collections::BTreeSet<String> {
         let resident = key.and_then(|key| self.sparse.get(key));
-        names.into_iter().filter(|name| resident.is_none_or(|channels| !channels.contains_key(*name))).cloned().collect()
+        names.into_iter().filter(|name| live.contains(*name) && resident.is_none_or(|channels| !channels.contains_key(*name))).cloned().collect()
     }
 
     fn dense_known(
@@ -344,19 +350,41 @@ impl Generations {
         has_endpoints: bool,
     ) -> Result<BTreeMap<String, [u32; 2]>> {
         debug_assert!(upper.is_none() || has_endpoints);
-        let mut reads = lower.into_iter().chain(upper).map(|key| (key, self.sparse_bytes(key))).collect::<Vec<_>>();
-        reads.dedup_by_key(|(key, _)| *key);
         let limits = r.device.limits();
         let available = limits.max_storage_buffer_binding_size.min(limits.max_buffer_size).saturating_sub(start);
         #[cfg(test)]
         let available = dense.sparse_available.unwrap_or(available);
+        // Keep one reusable layout per tick when the cached generations
+        // fit together. Under pressure only this sample's descriptors count.
+        let mut keys = lower.into_iter().chain(upper).collect::<Vec<_>>();
+        keys.dedup();
+        let whole = keys.iter().map(|key| self.sparse_bytes(key)).sum::<u64>()
+            <= available.min(table.size() - start);
+        let selected = |key: &crate::compute::ComputeTimeKey| {
+            let left = lower == Some(key);
+            let right = upper == Some(key);
+            self.sparse.get(key).into_iter().flatten().filter(move |(buffer, _)| {
+                whole || left && (dense.sparse_targets.contains_key(*buffer)
+                    || upper.is_some() && dense.sparse_current.contains_key(*buffer))
+                    || right && dense.sparse_next.contains_key(*buffer)
+            })
+        };
+        let reads = keys.into_iter().map(|key| {
+            (key, selected(key).map(|(_, channel)| channel_bytes(channel)).sum::<u64>())
+        }).collect::<Vec<_>>();
         // No redo can hold a pair the binding does not: refuse at this sample.
         let pair = reads.iter().map(|(_, bytes)| bytes).sum::<u64>();
         anyhow::ensure!(pair <= available, crate::gpu_memory::device_limit(
             format!("material table holding the sparse volume generations one sample reads, {}", dense.sparse_subject),
             format_args!("{} bytes in one storage binding", start + pair), format_args!("{} bytes", start + available), SPARSE_REMEDY));
-        let channels = |key: &crate::compute::ComputeTimeKey, at: u64| self.sparse.get(key).into_iter().flatten()
+        let channels = |key: &crate::compute::ComputeTimeKey, at: u64| selected(key)
             .scan(start + at, |at, (buffer, channel)| { let here = *at; *at += channel_bytes(channel); Some((buffer, channel, here)) });
+        for &(key, _) in &reads {
+            if let Some(placed) = self.region.resident.get(key)
+                && !placed.layout.iter().eq(selected(key).map(|(name, _)| name)) {
+                self.region.resident.remove(key);
+            }
+        }
         let placed = self.region.admit(&reads, table.size() - start, available);
         #[cfg(test)]
         if dense.sparse_unplaced_frames { self.region.largest_failed_pair = 0; }
@@ -364,15 +392,19 @@ impl Generations {
         let mut upper_at = BTreeMap::<&str, u64>::new();
         if let Some(placed) = placed {
             for (key, at) in placed {
-                for (_, channel, at) in channels(&key, at) { write_sparse_channel(r, table, at, channel)?; }
+                let placement = self.region.resident.get_mut(&key).expect("admitted sparse generation");
+                for (name, channel, at) in channels(&key, at) {
+                    write_sparse_channel(r, table, at, channel)?;
+                    placement.layout.push(name.clone());
+                }
             }
             if let Some(key) = lower {
-                for (buffer, _, at) in channels(key, self.region.resident[key]) {
+                for (buffer, _, at) in channels(key, self.region.resident[key].offset) {
                     lower_at.insert(buffer.as_str(), at);
                 }
             }
             if let Some(key) = upper {
-                for (buffer, _, at) in channels(key, self.region.resident[key]) {
+                for (buffer, _, at) in channels(key, self.region.resident[key].offset) {
                     upper_at.insert(buffer.as_str(), at);
                 }
             }
@@ -497,6 +529,9 @@ mod emission;
 pub(crate) use emission::TileCertificate;
 pub(crate) struct Dense {
     fields: Vec<Field>,
+    // Only installed descriptors supplied by live tile carriers need capture.
+    // A missing playback channel is an empty grid, including undrawn takes.
+    pub(crate) live_sparse: std::collections::BTreeSet<String>,
     pub sparse_targets: std::collections::BTreeMap<String,Vec<u32>>,
     pub sparse_next: BTreeMap<String,Vec<u32>>,
     pub sparse_current: BTreeMap<String,Vec<u32>>,
@@ -576,7 +611,10 @@ impl Dense {
             }
         }
         if destinations.is_empty() && sparse_targets.is_empty() {return Ok(None);}
-        let read = sparse_targets.keys().chain(sparse_current.keys()).chain(sparse_next.keys()).collect();
+        let read: std::collections::BTreeSet<&String> = sparse_targets.keys().chain(sparse_current.keys()).chain(sparse_next.keys()).collect();
+        let live_sparse = crate::sparse_volume::carriers(scene, |_| true)
+            .flat_map(|geometry| geometry.attributes.values())
+            .filter(|name| read.contains(name)).cloned().collect();
         // A blurred sample's table also holds the endpoint descriptors.
         let sparse_subject = sparse_binding(scene, &read, if sparse_next.is_empty() { 1 } else { 2 }, table_bytes + endpoint_bytes, &r.device.limits())?;
         let buffers=buffers.context("dense fields require retained buffers")?;
@@ -611,7 +649,7 @@ impl Dense {
         let range_words = if motion_params.is_empty() { 3 } else { 6 };
         let (emission,bytes)=emission::TiledFields::install(r,scene,buffers,&fields,range_words,emitters)?;
         let readback=crate::gpu_memory::buffer(&r.device,&wgpu::BufferDescriptor {label:Some("dense finite ranges"),size:bytes.max(4),usage:wgpu::BufferUsages::COPY_DST|wgpu::BufferUsages::MAP_READ,mapped_at_creation:false});
-        Ok(Some(Self {fields,sparse_targets,sparse_current,sparse_next,pipeline,initial,readback,certificates,emission,motion_params,range_words,endpoint_headers,endpoint_bytes,endpoint_links,sparse_subject,
+        Ok(Some(Self {fields,live_sparse,sparse_targets,sparse_current,sparse_next,pipeline,initial,readback,certificates,emission,motion_params,range_words,endpoint_headers,endpoint_bytes,endpoint_links,sparse_subject,
             #[cfg(test)] sparse_available: None, #[cfg(test)] sparse_unplaced_frames: false}))
     }
     /// Worst-case frame storage for one generation of every live sparse channel
@@ -640,6 +678,12 @@ impl Dense {
     pub(crate) fn initialize_endpoints(&self, queue: &wgpu::Queue, records: &wgpu::Buffer) {
         for (at, header) in &self.endpoint_headers { queue.write_buffer(records, *at, bytemuck::cast_slice(header)); }
         for (at, value) in &self.endpoint_links { queue.write_buffer(records, *at, bytemuck::bytes_of(value)); }
+    }
+
+    /// Only dense descriptors read the presentation pages. Sparse fields,
+    /// including directory and status, are staged while the solver owns them.
+    pub(crate) fn frame_columns(&self) -> impl Iterator<Item = &String> {
+        self.fields.iter().map(|field| &field.name)
     }
 
     pub(crate) fn has_dense_next(&self) -> bool {
@@ -1006,6 +1050,60 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    #[ignore = "requires pinned Slang and a real GPU"]
+    fn volume_light_groups_partition_the_noisy_image() -> Result<()> {
+        let renderer = Renderer::new()?;
+        for (guided, spectral) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut fixture: serde_json::Value = serde_json::from_str(include_str!("fixtures/shutter-ignition.json"))?;
+            fixture["materials"]["fire"]["lightgroup"] = "flame".into();
+            if guided {
+                fixture["nodes"].as_array_mut().unwrap().push(serde_json::json!({
+                    "type":"light", "shape":"point", "translation":[1,1,2], "energy":1, "radius":0
+                }));
+            }
+            if spectral {
+                let source = &mut fixture["programs"]["fire"]["source"];
+                *source = serde_json::Value::String(source.as_str().unwrap().replace(
+                    "i.emission :", "i.emission * (ctx.wavelength > 500. ? 1. : .5) :",
+                ));
+            }
+            let mut scene: Scene = v2::from_test_value(fixture)?;
+            scene.render.settings = v2::Settings::with_integrator(v2::Integrator::Path(Default::default()));
+            scene.render.settings.samples = 32;
+            scene.render.settings.disable_denoiser();
+            let outputs = crate::ReadbackOutputs {
+                light_groups: true,
+                float: crate::FloatOutputs { noisy_image: true, ..Default::default() },
+                ..Default::default()
+            };
+            let options = crate::InstallOptions {
+                readback: outputs,
+                light_groups: vec!["flame".into(), "ungrouped".into()],
+                ..Default::default()
+            };
+            let installed = renderer.install_with_options(scene, Path::new("."), options)?;
+            assert_eq!(installed.spectral, spectral);
+            let mut slot = installed.create_frame_slot(&renderer, crate::ReadbackPrecision::Float)?;
+            slot.submit_outputs(&installed, &renderer, 0., outputs)?;
+            let frame = slot.collect(&renderer)?;
+            let beauty = frame.noisy_rgba.unwrap();
+            let group = &frame.light_groups["ungrouped"];
+            let flame = &frame.light_groups["flame"];
+            assert!(flame.iter().any(|p| p[0] > 0.1), "fixture must contain visible emission");
+            assert_eq!(group.len(), beauty.len());
+            assert_eq!(flame.len(), beauty.len());
+            for (pixel, (source, total)) in group.iter().zip(beauty).enumerate() {
+                for channel in 0..3 {
+                    let error = (flame[pixel][channel] + source[channel] - total[channel]).abs();
+                    assert!(error <= 2e-6 * total[channel].abs().max(1.),
+                        "guided={guided} spectral={spectral} pixel {pixel} channel {channel}: ungrouped {source:?}, flame {:?}, noisy {total:?}", flame[pixel]);
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn dense_medium_fixture() -> serde_json::Value {
         serde_json::json!({"version":2,"composition":{"space":"3d","view":{"program":"std/standard"}},"render":{"resolution":[32,32],"duration":2},
             "buffers":{"d":{"type":"f32","dims":[2,2,2]},"v":{"type":"vec3","dims":[2,2,2]}},
@@ -1017,6 +1115,26 @@ mod tests {
             "materials":{"init":{"program":"init","inputs":{"d":{"buffer":"d"},"v":{"buffer":"v"}}},"step":{"program":"step","inputs":{"d":{"buffer":"d"},"v":{"buffer":"v"}}},"m":{"program":"medium","inputs":{"d":{"grid":"d"},"v":{"grid":"v"}}}},
             "simulation":{"t0":0,"dt":0.125,"seed":7,"state":["d","v"],"init":["init"],"steps":["step"]},
             "nodes":[{"type":"camera","name":"camera","translation":[0,0,4],"material":{"program":"std/camera","inputs":{"projection":"ortho","ortho_scale":2.5,"clip_end":10}}},{"type":"mesh","name":"volume","geometry":"box","materials":["m"],"scale":[1.2,0.8,0.5]}]})
+    }
+
+    #[test]
+    #[ignore="requires pinned Slang and a real GPU"]
+    fn shutter_grid_endpoints_follow_light_group_tables() -> Result<()> {
+        let r = Renderer::new()?;
+        let mut value = dense_medium_fixture();
+        value["geometry"]["box"]["attributes"]["velocity"] = serde_json::json!("v");
+        value["render"]["motion_blur"] = serde_json::json!({"shutter": 0.5});
+        let mut scene: Scene = v2::from_test_value(value)?;
+        scene.render.settings = v2::Settings::with_integrator(v2::Integrator::Path(Default::default()));
+        let mut options = crate::InstallOptions::default();
+        options.readback.light_groups = true;
+        options.light_groups = vec!["ungrouped".into()];
+        let installed = r.install_with_options(scene, Path::new("."), options)?;
+        let dense = installed.dense.as_ref().unwrap();
+        let first_header = dense.endpoint_headers.iter().map(|(at, _)| *at).min().unwrap();
+        assert!(first_header >= installed.material_table.records().size(),
+            "shutter grid header overlaps the installed material table");
+        Ok(())
     }
 
     #[test]
@@ -1226,6 +1344,7 @@ mod tests {
         assert!(!crate::compute::Compute::exposure_holds_noncanonical(&cursor));
         compute.restore_exposure_canonical(&mut encoder, &mut cursor);
         cursor.exposure = Some(compute.allocate_exposure(&[k0, k1.clone()].into(), &Default::default(), k1).context("pair exposure")?);
+        assert_eq!(cursor.test_exposure_bytes(), 0, "sparse capture must not duplicate solver pages");
         compute.select_exposure_sample(&mut encoder, &mut cursor, &early, read)?;
         assert!(crate::compute::Compute::exposure_holds_noncanonical(&cursor));
         compute.select_exposure_sample(&mut encoder, &mut cursor, &late, read)?;
@@ -1303,7 +1422,7 @@ mod tests {
             anyhow::bail!("generations beyond the binding rendered");
         };
         let message = format!("{error:#}");
-        for part in ["sparse volume generations one sample reads", "(8x8x8 cells), simulation dt 1/96, shutter 1", "exceeds device limit", "render without motion blur"] {
+        for part in ["sparse volume generations one sample reads", "\"gas_volume\"", "cells), simulation dt 1/96, shutter 1", "exceeds device limit", "render without motion blur"] {
             assert!(message.contains(part), "missing {part:?} in {message}");
         }
         let fits = render_sparse_with(&r, &smoke, None, |dense| dense.sparse_available = Some(sizes[3] + sizes[4]))?;
@@ -1425,10 +1544,10 @@ mod tests {
         let keys = (0..3).map(|tick| crate::compute::ComputeTimeKey::nominal(tick, 0)).collect::<Vec<_>>();
         let mut region = SparseRegion::default();
         assert!(region.admit(&[(&keys[0], 100)], 150, 500).is_some());
-        assert_eq!(region.resident.get(&keys[0]), Some(&0));
+        assert_eq!(region.resident.get(&keys[0]).map(|p| p.offset), Some(0));
         assert!(region.admit(&[(&keys[1], 100), (&keys[2], 100)], 150, 500).is_none());
         assert_eq!(region.largest_failed_pair, 200);
-        assert_eq!(region.resident.get(&keys[0]), Some(&0), "rejected pair must not evict resident generation");
+        assert_eq!(region.resident.get(&keys[0]).map(|p| p.offset), Some(0), "rejected pair must not evict resident generation");
     }
 
     #[test]
@@ -1462,8 +1581,8 @@ mod tests {
         std::fs::write(&path, serde_json::to_vec(&smoke)?)?;
         let settings = vork_scene::Profile::load("std/path")?.resolve(&Default::default())?;
         let scene = crate::load_with_settings_in(&path, settings, None, &Default::default())?;
-        let installed = r.install(scene, dir.path())?;
-        let dense = installed.dense.as_ref().context("expected sparse dense publication")?;
+        let mut installed = r.install(scene, dir.path())?;
+        let dense = installed.dense.as_mut().context("expected sparse dense publication")?;
         assert!(!dense.sparse_targets.is_empty() && !dense.sparse_current.is_empty() && !dense.sparse_next.is_empty());
 
         let base_bytes = installed.material_table.records().size();
@@ -1497,13 +1616,13 @@ mod tests {
         });
         let readback = r.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("sparse descriptor test readback"),
-            size: start,
+            size: table.size(),
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
         let read_words = || -> Result<Vec<u32>> {
             let mut encoder = r.device.create_command_encoder(&Default::default());
-            encoder.copy_buffer_to_buffer(&table, 0, &readback, 0, start);
+            encoder.copy_buffer_to_buffer(&table, 0, &readback, 0, table.size());
             let sub = r.queue.submit([encoder.finish()]);
             let (tx, rx) = std::sync::mpsc::channel();
             readback.map_async(wgpu::MapMode::Read, .., move |res| { let _ = tx.send(res); });
@@ -1526,12 +1645,22 @@ mod tests {
             }
         };
 
+        // A channel cached for a different reader must not consume this pair's capacity.
+        generations.insert_sparse(Some(keys[1].clone()), vec![("other".into(),
+            make_channel("other", capacity as usize / 4, 0x5555))]);
         // 1. Placed pair [K0, K1]: all three descriptor sets hold valid pointers.
         generations.select_sparse(&r, &table, start, dense, Some(&keys[0]), Some(&keys[1]), true)?;
         let words = read_words()?;
         check_all(&words, &dense.sparse_targets, true, "placed [K0, K1] targets");
         check_all(&words, &dense.sparse_current, true, "placed [K0, K1] current");
         check_all(&words, &dense.sparse_next, true, "placed [K0, K1] next");
+
+        for (targets, tag) in [(&dense.sparse_targets, 0x1111), (&dense.sparse_current, 0x1111), (&dense.sparse_next, 0x2222)] {
+            for &dst in targets.values().flatten() {
+                let payload = dst.wrapping_add(words[dst as usize + abi::SPARSE_GRID_POINTER_OFFSET]) as usize;
+                assert_eq!(&words[payload..payload + 5], &[4, tag, tag, tag, tag]);
+            }
+        }
 
         // 2. Single-endpoint [K2] evicts [K0, K1] and overwrites offset 0..single_large:
         //    targets point at K2, while current and next must be cleared to [0, 0].
@@ -1558,6 +1687,21 @@ mod tests {
         });
         generations.select_sparse(&r, &closed_table, base_bytes, dense, Some(&keys[0]), None, false)?;
         generations.select_sparse(&r, &closed_table, base_bytes, dense, Some(&keys[2]), None, false)?;
+        // Force subsets of the same size at one tick, using one descriptor.
+        let dst = *dense.sparse_targets.values().flatten().next().unwrap();
+        let mut swap = Generations::default();
+        swap.insert_sparse(Some(keys[0].clone()), vec![
+            ("a".into(), make_channel("a", 4, 11)),
+            ("b".into(), make_channel("b", 4, 22)),
+            ("unused".into(), make_channel("unused", capacity as usize / 4, 33)),
+        ]);
+        for (name, tag) in [("a", 11), ("b", 22), ("a", 11)] {
+            dense.sparse_targets = [(name.to_owned(), vec![dst])].into();
+            swap.select_sparse(&r, &table, start, dense, Some(&keys[0]), None, true)?;
+            let words = read_words()?;
+            let payload = dst.wrapping_add(words[dst as usize + abi::SPARSE_GRID_POINTER_OFFSET]) as usize;
+            assert_eq!(&words[payload..payload + 5], &[4, tag, tag, tag, tag]);
+        }
         Ok(())
     }
 
@@ -1679,6 +1823,7 @@ mod tests {
                 "motion_blur": { "shutter": 1.0, "position": "center" }
             },
             "buffers": {
+                "scratch": { "type": "f32", "dims": [2, 2, 2] },
                 "d": { "type": "f32", "dims": [2, 2, 2] },
                 "v": { "type": "vec3", "dims": [2, 2, 2] },
                 "tri_col": { "type": "vec3", "data": [[0.5, 0.5, 0.5], [0.5, 0.5, 0.5], [0.5, 0.5, 0.5]] }
@@ -1694,19 +1839,19 @@ mod tests {
                 }
             },
             "programs": {
-                "init": { "source": "struct Inputs {}; void compute(ComputeContext c, Inputs i) { d_store(c.id.x, 0.3); v_store(c.id.x, float3(0.5, 0.0, 0.0)); }", "schedule": "simulation", "dispatch": 8 },
-                "step": { "source": "struct Inputs {}; void compute(ComputeContext c, Inputs i) { d_store(c.id.x, d_load(c.id.x) + 0.05); v_store(c.id.x, v_load(c.id.x) + float3(0.1, 0.0, 0.0)); }", "schedule": "simulation", "dispatch": 8 },
+                "init": { "source": "struct Inputs {}; void compute(ComputeContext c, Inputs i) { scratch_store(c.id.x, 1.0); d_store(c.id.x, 0.3); v_store(c.id.x, float3(0.5, 0.0, 0.0)); }", "schedule": "simulation", "dispatch": 8 },
+                "step": { "source": "struct Inputs {}; void compute(ComputeContext c, Inputs i) { scratch_store(c.id.x, scratch_load(c.id.x) + 1.0); d_store(c.id.x, d_load(c.id.x) + 0.05); v_store(c.id.x, v_load(c.id.x) + float3(0.1, 0.0, 0.0)); }", "schedule": "simulation", "dispatch": 8 },
                 "frame_tick": { "source": "struct Inputs {}; void compute(ComputeContext c, Inputs i) { tri_col_store(c.id.x, tri_col_load(c.id.x)); }", "schedule": "frame", "dispatch": 3 },
                 "medium": { "source": "import std.grid; struct Inputs { FloatGrid d; }; MediumCoefficients medium(MediumContext c, Inputs i) { MediumCoefficients m; float d = sample_grid(i.d, c.position); m.absorption = float3(d); m.emission = float3(d * 0.5, d * 0.25, 0.0); return m; }" }
             },
             "materials": {
-                "init": { "program": "init", "inputs": { "d": { "buffer": "d" }, "v": { "buffer": "v" } } },
-                "step": { "program": "step", "inputs": { "d": { "buffer": "d" }, "v": { "buffer": "v" } } },
+                "init": { "program": "init", "inputs": { "scratch": { "buffer": "scratch" }, "d": { "buffer": "d" }, "v": { "buffer": "v" } } },
+                "step": { "program": "step", "inputs": { "scratch": { "buffer": "scratch" }, "d": { "buffer": "d" }, "v": { "buffer": "v" } } },
                 "frame_tick": { "program": "frame_tick", "inputs": { "tri_col": { "buffer": "tri_col" } } },
                 "m": { "program": "medium", "inputs": { "d": { "grid": "d" } } },
                 "mat": { "inputs": { "base_color": { "attribute": "COLOR_0" } } }
             },
-            "simulation": { "t0": "3/96", "dt": "1/8", "seed": 7, "state": ["d", "v"], "init": ["init"], "steps": ["step"] },
+            "simulation": { "t0": "3/96", "dt": "1/8", "seed": 7, "state": ["d", "v", "scratch"], "init": ["init"], "steps": ["step"] },
             "nodes": [
                 { "type": "camera", "name": "camera", "translation": [0, 0, 4], "material": { "program": "std/camera", "inputs": { "projection": "ortho", "ortho_scale": 2.5, "clip_end": 10 } } },
                 { "type": "mesh", "name": "volume", "geometry": "box", "materials": ["m"], "scale": [1.2, 0.8, 0.5] },
@@ -1729,6 +1874,40 @@ mod tests {
         })?.unpack()?;
         let rgba = out.linear_rgba.context("missing beauty")?;
         assert!(rgba.iter().flatten().all(|v| v.is_finite()), "rendered pixels must be finite");
+
+        // Exercise the actual page copies. The material grid and motion-only
+        // velocity move with selection. Solver scratch stays at the latest tick.
+        let compute = installed.compute.as_ref().context("volume producer")?;
+        let sim = installed.scene.simulation.as_ref().unwrap();
+        let tick = |n| vork_time::Request::Tick(n, sim.t0.clone(), sim.dt.clone());
+        let keys = [compute.request_key(&tick(0))?, compute.request_key(&tick(1))?];
+        let exposure = compute.allocate_exposure(&keys.clone().into(), &Default::default(), keys[1].clone())
+            .context("pair exposure")?;
+        for (n, key) in keys.iter().enumerate() {
+            compute.advance_to_tick(&r, sim, n as u32)?;
+            let mut encoder = r.device.create_command_encoder(&Default::default());
+            compute.save_exposure_sample(&mut encoder, &exposure, key);
+            r.queue.submit([encoder.finish()]);
+        }
+        let mut cursor = compute.cursor.lock().unwrap();
+        cursor.exposure = Some(exposure);
+        let check = |cursor: &crate::compute::Cursor, expected: [f32; 3]| -> Result<()> {
+            for (name, value) in ["d", "v", "scratch"].into_iter().zip(expected) {
+                let (page, offset, _) = compute.committed_column(cursor, name)?[0];
+                let actual = f32::from_bits(crate::compute::read_words(&r, page, offset, 1)?[0]);
+                assert!((actual - value).abs() < 1e-6, "{name}: {actual} expected {value}");
+            }
+            Ok(())
+        };
+        let mut encoder = r.device.create_command_encoder(&Default::default());
+        compute.select_exposure_sample(&mut encoder, &mut cursor, &tick(0), crate::compute::ExposureRead::Frame)?;
+        r.queue.submit([encoder.finish()]);
+        check(&cursor, [0.3, 0.5, 2.0])?;
+        let mut encoder = r.device.create_command_encoder(&Default::default());
+        compute.restore_exposure_canonical(&mut encoder, &mut cursor);
+        cursor.exposure = None;
+        r.queue.submit([encoder.finish()]);
+        check(&cursor, [0.35, 0.6, 2.0])?;
         Ok(())
     }
 
@@ -1881,6 +2060,17 @@ mod tests {
             if shutter > 0.0 {
                 value["render"]["motion_blur"] = serde_json::json!({ "shutter": shutter, "position": "center" });
             }
+            if value["nodes"][1]["geometry"] == "box" {
+                // The medium still binds both take grids, but only a separate
+                // dense box is drawn. A frame program drives shutter selection.
+                value["buffers"]["cells"] = serde_json::json!({"type":"f32","dims":[2,2,2]});
+                value["geometry"]["box"] = serde_json::json!({"topology":"volume","attributes":{"density":"cells"}});
+                value["programs"]["tick"] = serde_json::json!({
+                    "source":"struct Inputs {}; void compute(ComputeContext c, Inputs i) { cells_store(c.id.x, 0.0); }",
+                    "schedule":"frame","dispatch":8
+                });
+                value["materials"]["tick"] = serde_json::json!({"program":"tick","inputs":{"cells":{"buffer":"cells"}}});
+            }
             let mut scene: Scene = v2::from_test_value(value)?;
             scene.render.settings = v2::Settings::with_integrator(v2::Integrator::Path(Default::default()));
             scene.render.settings.samples = 4;
@@ -1902,6 +2092,9 @@ mod tests {
         let active = render_at(make_scene(serde_json::json!({ "active": true, "visible": true }), 0.0)?, 0.5)?;
         assert_ne!(active, hidden, "active emissive volume must illuminate the frame");
         assert!(active.iter().any(|p| p[0] > 0.1), "expected emission in active frame");
+
+        let drawless = render_at(make_scene(serde_json::json!({"geometry":"box"}), 1.0)?, 0.5)?;
+        crate::test_linear::assert_linear_eq(&drawless, &hidden);
 
         // Static active: false must render without panicking and match visible: false.
         let inactive = render_at(make_scene(serde_json::json!({ "active": false }), 0.0)?, 0.25)?;
@@ -1955,7 +2148,11 @@ mod tests {
         assert_eq!(carried.sparse_demand(), 0);
         assert!(carried.sparse_empty.is_empty(), "empty-descriptor tracking must reset for the retry");
         assert_eq!(carried.captures, 1, "carried sparse capture count stays exact");
-        assert!(carried.missing_sparse(Some(&key), [&"density".to_string()]).is_empty(), "decoded channel is reused");
+        let live = std::collections::BTreeSet::from(["density".to_string(), "velocity".to_string()]);
+        let names = ["density".to_string(), "velocity".to_string(), "recorded".to_string()];
+        assert_eq!(carried.missing_sparse(&live, Some(&key), &names),
+            std::collections::BTreeSet::from(["velocity".to_string()]),
+            "reuse decoded density and leave absent playback empty");
         assert!(carried.recorded.contains(&key), "recorded-take keys stay deduplicated");
         assert_eq!(carried.sparse_bytes(&key), bytes);
     }

@@ -1286,14 +1286,9 @@ impl GeometryUpload<'_> {
             },
             layout,
             uv_sets: *uv_sets,
-            // Static upload and retained consumers share the immutable decoded mesh.
-            // Evaluated uploads keep separate CPU identities: closure and topology
-            // plans distinguish them from static uses of the same decoded source.
-            exit_geometry: Some(if layout.deform {
-                std::sync::Arc::new((**geometry).clone())
-            } else {
-                std::sync::Arc::clone(geometry)
-            }),
+            // The CPU mesh is immutable. Evaluated draws own separate vertex
+            // buffers, which identify their mutable displacement state.
+            exit_geometry: Some(std::sync::Arc::clone(geometry)),
             exit_bvh: None,
             indices: index_buffer,
             refit_indices: None,

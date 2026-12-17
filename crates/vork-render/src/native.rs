@@ -1343,7 +1343,7 @@ import bsdf;
         let frame = fields!(crate::Uniform: vp, light_vp, eye, background, radiance, params, flags,
             previous_vp, next_vp, inverse_vp, view, ao, projection, lens, aperture, temporal, environment,
             environment_rotation, environment_color, environment_mean, scene, shadow_links,
-            integrator, sampling, environment_links, medium, display, post, composite_projection, composite_optics, composite_sensor, composite_shutter, composite_step, camera_sample, camera_program, field_geometry, clay_key, clay_fill, clay_surface, photon_aperture);
+            integrator, sampling, environment_links, medium, display, post, composite_projection, composite_optics, composite_sensor, composite_shutter, composite_step, camera_sample, camera_program, field_geometry, clay_key, clay_fill, clay_surface, photon_aperture, preview_film);
         let object = fields!(crate::GpuObject: model, previous_model, next_model, opacity, material_index, reserved, metadata, padding);
         let light = fields!(crate::lights::Light: shadow_offsets, position,
             direction, radiance, params, emitter_u, emitter_v, emission, projection);

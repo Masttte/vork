@@ -305,10 +305,7 @@ mod tests {
     #[test]
     #[ignore = "requires pinned Slang"]
     fn enum_tokens_preserve_explicit_values_and_author_defaults() -> Result<()> {
-        let abi = Abi { aov_count: 0,
-            context: Abi::spec_context(),
-            closure: openpbr_fields(),
-        };
+        let abi = Abi::openpbr(0);
         let source = "// enum values are intentionally nonsequential\nenum Finish { Matte = 17, Glossy = -3 }; struct Inputs { Finish finish=Finish::Glossy; }; Closure surface(ShadingContext ctx, Inputs inputs) { Closure c={}; c.base_weight=float(int(inputs.finish)); return c; }";
         let program = Compiler::discover().compile_surface(
             &abi,

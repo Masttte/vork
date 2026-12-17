@@ -31,7 +31,7 @@ VisibilityOutput visible(Visibility v,uint primitive,bool front,bool single) {
 #endif
     }
     var position=v.position;position.z=depth;
-    opaque_depth(v.sample,position);
+    depth=opaque_depth(v.sample,position,v.object);
     return VisibilityOutput(visibility_key(v.object,primitive),depth);
 }
 

@@ -1,4 +1,5 @@
 """Exercise the same take producer, archive and render paths as the CLI."""
+import argparse
 from copy import deepcopy
 from fractions import Fraction
 import json
@@ -272,12 +273,78 @@ void compute(ComputeContext c, Inputs inputs) {
     assert 'attribute "density": non-finite value at tile 1, voxel 0, component 0' in bad.stderr
 
 
+def sparse_shutter_growth(work):
+    # The earlier tick uses three rows. At the later tick rows zero and one
+    # hold keys 1 and 2, leaving the previous key 2 in the unused third row.
+    # Selecting only the earlier count would read [1, 2, 2].
+    doc = scene()
+    doc["render"]["motion_blur"] = {"shutter": 1, "position": "start"}
+    for name, kind, size in [("keys", "u32", 1), ("tiles", "u32", 1),
+                             ("density", "f32", 512), ("velocity", "vec3", 512)]:
+        doc["buffers"][name] = {"type": kind, "dims": [size, 1, 1]}
+    doc["geometry"]["gas"] = {
+        "topology": "volume",
+        "tile_grid": {"dimensions": [24, 8, 8], "domain_size": [2, 2, 2],
+                      "keys": "keys", "count": "tiles"},
+        "attributes": {"density": "density", "velocity": "velocity"},
+    }
+    doc["nodes"].append({"type": "mesh", "geometry": "gas", "materials": ["gas"]})
+    doc["programs"] = {
+        "gas": {"source": """
+import std.grid;
+struct Inputs { FloatGrid density; };
+MediumCoefficients medium(MediumContext c, Inputs i) {
+    float d = sample_grid(i.density, c.position);
+    MediumCoefficients m = {};
+    m.emission = d * float3(1., 0., 0.);
+    return m;
+}
+"""},
+        "fill": {"schedule": "simulation", "dispatch": 1, "source": """
+struct Inputs {};
+void compute(ComputeContext c, Inputs i) {
+    uint count = c.frame == 2 ? 3u : 2u;
+    tiles_store(0, count);
+    for (uint row = 0; row < count; ++row) {
+        keys_store(row, 3u - count + row);
+        for (uint voxel = 0; voxel < 512; ++voxel) density_store(row * 512u + voxel, 1.);
+    }
+}
+"""},
+    }
+    doc["materials"]["gas"] = {"program": "gas", "inputs": {"density": {"grid": "density"}}}
+    doc["materials"]["fill"] = {"program": "fill", "inputs": {
+        name: {"buffer": name} for name in ["keys", "tiles", "density"]
+    }}
+    doc["simulation"] = {
+        "t0": 0, "dt": "1/8", "seed": 1, "state": ["keys", "tiles", "density", "velocity"],
+        "init": ["fill"], "steps": ["fill"],
+        "repeats": [{"start": 0, "end": 1, "iterations": 1,
+                     "grow": {"count": "tiles", "buffers": ["keys", "density", "velocity"]}}],
+    }
+    source = work / "sparse-shutter.json"
+    write_scene(source, doc)
+    picture = work / "sparse-shutter.png"
+    command("render", source, "--profile", "std/path", "--set", "samples=4",
+            "--at", "0.25", "--out", picture)
+    assert picture.is_file()
+
+
+def run(work, case):
+    if case in ("all", "nonfinite"):
+        publication_and_playback(work)
+        sparse_padding(work)
+    if case in ("all", "shutter"):
+        sparse_shutter_growth(work)
+
+
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("case", nargs="?", choices=("all", "nonfinite", "shutter"), default="all")
+    case = parser.parse_args().case
     keep = os.environ.get("VORK_TAKE_TEST_OUT")
     if keep:
-        publication_and_playback(Path(keep))
-        sparse_padding(Path(keep))
+        run(Path(keep), case)
     else:
         with tempfile.TemporaryDirectory() as directory:
-            publication_and_playback(Path(directory))
-            sparse_padding(Path(directory))
+            run(Path(directory), case)

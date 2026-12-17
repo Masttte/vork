@@ -863,14 +863,14 @@ struct InFlightChunk {
 /// Bounds queued GPU work for heavy or unmeasured streaming raster passes by
 /// pacing submissions in a small sliding window without per-chunk query-resolve
 /// barriers, preserving wave-tail overlap between concurrent submissions while
-/// feeding live serialized chunk timings back into chunk sizing and budget.
+/// using completion intervals to estimate chunk cost and pass wall time for throughput.
 pub(crate) struct LivePacer {
     label: &'static str,
     in_flight: VecDeque<InFlightChunk>,
     in_flight_est_ms: f64,
     pass_started: Instant,
+    completion_interval: std::ops::Range<Instant>,
     total_groups: u64,
-    last_retire: Instant,
     flushed_initial: bool,
     policy: PacerPolicy,
     trace: bool,
@@ -887,8 +887,8 @@ impl LivePacer {
             in_flight: VecDeque::with_capacity(FAST_IN_FLIGHT_LIMIT + 1),
             in_flight_est_ms: 0.,
             pass_started: now,
+            completion_interval: now..now,
             total_groups: 0,
-            last_retire: now,
             flushed_initial: false,
             policy,
             trace: std::env::var_os("VORK_TRACE_RASTER_DISPATCHES").is_some(),
@@ -905,7 +905,7 @@ impl LivePacer {
 
     fn reset_clock_at(&mut self, now: Instant) {
         self.pass_started = now;
-        self.last_retire = now;
+        self.completion_interval = now..now;
     }
 
     /// Drain GPU work submitted before this paced pass once and start the pass
@@ -949,10 +949,7 @@ impl LivePacer {
             return;
         }
         let _ = r.device.poll(wgpu::PollType::Poll);
-        while self.in_flight.front().is_some_and(|front| front.done.load(Ordering::Acquire)) {
-            let item = self.in_flight.pop_front().unwrap();
-            self.complete_item(item);
-        }
+        self.retire_completed(None);
     }
 
     fn wait_oldest(&mut self, r: &Renderer) -> anyhow::Result<()> {
@@ -960,23 +957,33 @@ impl LivePacer {
             return Ok(());
         };
         r.wait(Some(item.submission.clone()))?;
-        self.complete_item(item);
+        self.retire_completed(Some(item));
         Ok(())
     }
 
-    fn complete_item(&mut self, item: InFlightChunk) {
-        self.complete_item_at(item.groups, item.est_ms, item.submitted_at, Instant::now());
+    fn retire_completed(&mut self, mut waited: Option<InFlightChunk>) {
+        let now = Instant::now();
+        while let Some(item) = waited.take().or_else(|| {
+            self.in_flight.pop_front_if(|front| front.done.load(Ordering::Acquire))
+        }) {
+            self.complete_item_at(item.groups, item.est_ms, item.submitted_at, now);
+        }
     }
 
     fn complete_item_at(&mut self, groups: u32, est_ms: f64, submitted_at: Instant, now: Instant) {
         self.in_flight_est_ms = (self.in_flight_est_ms - est_ms).max(0.);
-        let serialized_ms = now.saturating_duration_since(self.last_retire.max(submitted_at)).as_secs_f64() * 1000.;
-        self.last_retire = now;
-        let ms = serialized_ms.max(0.05);
+        // Exclude queue time already charged to prior work. All completions
+        // observed in one poll share a timestamp and the same interval start:
+        // no callback gets a near-zero sample merely because it ran second.
+        if now > self.completion_interval.end {
+            self.completion_interval = self.completion_interval.end..now;
+        }
+        let elapsed = now.saturating_duration_since(submitted_at.max(self.completion_interval.start));
+        let ms = (elapsed.as_secs_f64() * 1000.).max(0.05);
         if self.trace {
             let _ = writeln!(
                 std::io::stderr(),
-                "raster dispatch: {} groups={} gpu_ms={ms:.6}",
+                "raster dispatch: {} groups={} interval_ms={ms:.6}",
                 self.label,
                 groups
             );
@@ -1044,6 +1051,7 @@ impl LivePacer {
         est_ms: f64,
         next_label: &str,
     ) {
+        let submitted_at = Instant::now();
         let Some(submission) = segments.work_boundary_labeled_paced(r, encoder, Some(next_label)) else {
             return;
         };
@@ -1057,7 +1065,7 @@ impl LivePacer {
             submission,
             groups,
             est_ms,
-            submitted_at: Instant::now(),
+            submitted_at,
             done,
         });
     }
@@ -1143,20 +1151,22 @@ impl Work {
                         self.separate, segments.streaming(), self.groups,
                     );
                 }
+                // A warm pass can fit the frame budget while still needing
+                // several dispatches. Only live feedback depends on streaming.
+                let policy = self.adaptive_policy(effective);
                 if use_pacer {
-                    return self.encode_adaptive_paced(r, encoder, segments, label, specialized, effective, build_chunk.as_ref());
+                    return self.encode_adaptive_paced(r, encoder, segments, label, specialized, policy, build_chunk.as_ref());
                 }
-                let budget_groups = Budget::groups_for_rate(unit_ms).clamp(MIN_GROUPS, self.groups.max(MIN_GROUPS));
-                let chunk_groups = (1u32 << budget_groups.ilog2()).clamp(MIN_GROUPS, self.groups.max(MIN_GROUPS));
+                let chunk_groups = policy.chunk_groups();
                 let mut dispatches = Vec::new();
                 let mut cursor = (0usize, 0u32);
                 while let Some(chunk) = build_chunk(cursor.0, cursor.1, chunk_groups) {
                     dispatches.push(chunk.dispatch);
                     cursor = (chunk.next_range, chunk.next_offset);
                 }
-                let split = chunk_groups < self.groups;
+                let split = dispatches.len() > 1;
                 let refs: Vec<&crate::graph::Dispatch> = dispatches.iter().collect();
-                self.encode_unpaced(r, encoder, segments, label, specialized, &refs, split, unit_ms, pass_ms);
+                self.encode_unpaced(r, encoder, segments, label, specialized, &refs, split, unit_ms, pass_ms, Some(chunk_groups));
                 Ok(())
             }
             WorkSource::Levels { levels, build } => {
@@ -1184,7 +1194,7 @@ impl Work {
                     return self.encode_levels_paced(r, encoder, segments, label, specialized, effective, max_groups, levels, build.as_ref(), full, units.len());
                 }
                 let dispatches: Vec<&crate::graph::Dispatch> = units.iter().flatten().collect();
-                self.encode_unpaced(r, encoder, segments, label, specialized, &dispatches, split, unit_ms, pass_ms);
+                self.encode_unpaced(r, encoder, segments, label, specialized, &dispatches, split, unit_ms, pass_ms, None);
                 Ok(())
             }
         }
@@ -1193,7 +1203,7 @@ impl Work {
     fn encode_unpaced(
         &self, r: &Renderer, encoder: &mut wgpu::CommandEncoder,
         segments: &mut crate::command_finish::Segments, label: &'static str, specialized: bool,
-        dispatches: &[&crate::graph::Dispatch], split: bool, unit_ms: f64, pass_ms: f64,
+        dispatches: &[&crate::graph::Dispatch], split: bool, unit_ms: f64, pass_ms: f64, submission_groups: Option<u32>,
     ) {
         let dispatch_label = |index: usize, dispatch: &crate::graph::Dispatch| -> String {
             if let Some(dlabel) = &dispatch.label {
@@ -1218,12 +1228,21 @@ impl Work {
                 dispatch.encode_raster(&mut pass, specialized);
             }
         } else {
+            let mut open_groups = 0u32;
             for (index, dispatch) in dispatches.iter().enumerate() {
                 let dlabel = dispatch_label(index, dispatch);
-                if index != 0 && self.separate {
+                let groups = dispatch.workgroups();
+                let ms = unit_ms * f64::from(groups);
+                // A Vulkan recording cut alone can be merged at submission.
+                // Preserve the adaptive batch size even without live feedback.
+                if open_groups > 0 && submission_groups.is_some_and(|limit| groups > limit.saturating_sub(open_groups)) {
+                    segments.work_boundary_labeled(r, encoder, Some(&dlabel), ms);
+                    open_groups = 0;
+                } else if index != 0 && self.separate {
                     crate::command_finish::submission_boundary_labeled(r, encoder, segments, Some(&dlabel));
                 }
-                segments.admit_labeled(r, encoder, unit_ms * f64::from(dispatch.workgroups()), Some(&dlabel));
+                segments.admit_labeled(r, encoder, ms, Some(&dlabel));
+                open_groups = open_groups.saturating_add(groups);
                 let writes = measurements.writes(r, &self.budget, dispatch.workgroups());
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some(&dlabel), timestamp_writes: writes,
@@ -1234,6 +1253,10 @@ impl Work {
         measurements.finish(r, encoder, segments);
     }
 
+    fn adaptive_policy(&self, effective_rate: Option<f64>) -> PacerPolicy {
+        PacerPolicy::new_with_rate(effective_rate, self.cold_ms, DISPATCH_TARGET_MS, MIN_GROUPS, self.groups, false)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn encode_adaptive_paced(
         &self,
@@ -1242,10 +1265,9 @@ impl Work {
         segments: &mut crate::command_finish::Segments,
         label: &'static str,
         specialized: bool,
-        effective_rate: Option<f64>,
+        policy: PacerPolicy,
         build_chunk: &(dyn Fn(usize, u32, u32) -> Option<AdaptiveChunk> + Send + Sync),
     ) -> anyhow::Result<()> {
-        let policy = PacerPolicy::new_with_rate(effective_rate, self.cold_ms, DISPATCH_TARGET_MS, MIN_GROUPS, self.groups, false);
         let mut pacer = LivePacer::new(label, policy);
         let mut cursor = (0usize, 0u32);
         let mut chunk_index = 0usize;
@@ -1265,7 +1287,7 @@ impl Work {
             if open_groups > 0
                 && (chunk.phase_boundary
                     || open_est_ms + dispatch_est_ms > DISPATCH_TARGET_MS
-                    || open_groups.saturating_add(dispatch_groups) > chunk_groups.max(4096))
+                    || open_groups.saturating_add(dispatch_groups) > chunk_groups)
             {
                 pacer.submit_batch(r, encoder, segments, open_groups, open_est_ms, &dlabel);
                 open_groups = 0;
@@ -1290,7 +1312,7 @@ impl Work {
                 || !has_more_same_phase
                 || (!pacer.policy.measured_budget && chunk_index == 0)
                 || (open_est_ms + dispatch_est_ms >= DISPATCH_TARGET_MS)
-                || (open_groups + dispatch_groups >= chunk_groups.max(4096));
+                || (open_groups + dispatch_groups >= chunk_groups);
 
             if !is_first && self.separate && !is_metal {
                 encoder.submission_boundary();
@@ -1795,6 +1817,78 @@ mod tests {
         // Peak-heavy pilots (0.8 ms/group) cap down to MIN_GROUPS (16).
         segments.raster_feedback.get_or_insert_with(Feedback::default).observe(&pilot, 0.8);
         assert_eq!(work.effective_max_groups(&segments), MIN_GROUPS);
+    }
+
+    #[test]
+    #[ignore = "requires supported GPU and pinned Slang"]
+    fn warm_adaptive_pass_submits_before_its_final_chunk() -> anyhow::Result<()> {
+        let r = crate::test_renderer()?;
+        let shader = r.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: None,
+            source: wgpu::ShaderSource::Wgsl("@group(0) @binding(0) var<storage,read_write> count: atomic<u32>; @compute @workgroup_size(1) fn main() { atomicAdd(&count, 1u); }".into()),
+        });
+        let pipeline = r.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: None, layout: None, module: &shader, entry_point: Some("main"),
+            compilation_options: Default::default(), cache: None,
+        });
+        let buffer = r.device.create_buffer(&wgpu::BufferDescriptor {
+            label: None, size: 4, usage: wgpu::BufferUsages::STORAGE, mapped_at_creation: false,
+        });
+        let bind = r.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None, layout: &pipeline.get_bind_group_layout(0),
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() }],
+        });
+        let budget = Budget::default();
+        let groups = 256;
+        budget.update((TARGET_MS + DISPATCH_TARGET_MS) / (2. * f64::from(groups)));
+        let work = Work::adaptive(groups, groups, budget, reflection_cold_ms(1), false, move |_, offset, limit| {
+            let n = limit.min(groups - offset);
+            (n > 0).then(|| AdaptiveChunk {
+                dispatch: crate::graph::Dispatch::new(&pipeline, bind.clone(), [n, 1, 1]),
+                next_range: 0, next_offset: offset + n, phase_boundary: false,
+            })
+        });
+        let mut segments = crate::command_finish::Segments::default();
+        segments.begin(true);
+        let mut encoder = segments.encoder(&r, None);
+        let before = crate::command_finish::submission_count();
+        work.encode(&r, &mut encoder, &mut segments, "warm adaptive", false)?;
+        assert!(crate::command_finish::submission_count() > before);
+        r.wait(Some(crate::command_finish::Segments::submit(&r.queue, encoder)))?;
+        Ok(())
+    }
+
+    #[test]
+    fn queued_chunks_do_not_charge_the_same_wait_twice() {
+        use std::time::Duration;
+        let start = Instant::now();
+        let policy = PacerPolicy::new(&Budget::default(), 1., 100., MIN_GROUPS, 1024);
+        let mut pacer = LivePacer::new_at("test", policy, start);
+        let groups = pacer.chunk_groups();
+        let estimate = f64::from(groups) * pacer.estimate_rate();
+        for _ in 0..2 {
+            pacer.record_submitted(groups, estimate);
+        }
+        let first = start + Duration::from_millis(90);
+        pacer.complete_item_at(groups, estimate, start, first);
+        pacer.complete_item_at(groups, estimate, start, first + Duration::from_millis(90));
+        assert_eq!(pacer.chunk_groups(), groups);
+    }
+
+    #[test]
+    fn coalesced_completions_do_not_trigger_speculative_growth() {
+        let start = Instant::now();
+        let policy = PacerPolicy::new(&Budget::default(), 1., 100., MIN_GROUPS, 1024);
+        let mut pacer = LivePacer::new_at("reflections", policy, start);
+        let groups = pacer.chunk_groups();
+        let retired = start + std::time::Duration::from_millis(95);
+        let estimate = f64::from(groups) * pacer.estimate_rate();
+        pacer.record_submitted(groups, estimate);
+        pacer.record_submitted(groups, estimate);
+        for offset in [0, 1] {
+            pacer.complete_item_at(groups, estimate, start + std::time::Duration::from_millis(offset), retired);
+        }
+        assert!(pacer.chunk_groups() <= groups);
     }
 
     #[test]

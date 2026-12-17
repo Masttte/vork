@@ -30,7 +30,7 @@ fn run_stages(script: &str, stages: &[&str]) {
 #[test]
 #[ignore = "requires a supported GPU and pinned Slang"]
 fn rigid_stages_agree_on_cached_pairs_after_row_moves() {
-    run_stages("rigid_cached_pairs.py", &["convex_axes", "advance_limit", "prepare_contacts", "wake_changes"]);
+    run_stages("rigid_cached_pairs.py", &["convex_axes", "advance_limit", "prepare_contacts", "wake_changes", "cache_contacts", "dense_colour"]);
 }
 
 #[test]

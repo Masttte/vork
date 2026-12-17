@@ -65,14 +65,32 @@ public float camera_emitter_depth(uint sample,uint2 pixel) {
     return clip.z/clip.w;
 }
 
-public void opaque_depth(uint sample,float4 position) {
+public float opaque_depth(uint sample,float4 position,uint object) {
     if(frame.shadow_links.w!=0u && position.z>camera_emitter_depth(sample,uint2(position.xy))) discard;
-    if(fragments[2]==0u) return;
-#ifndef VORK_SOFTWARE_RASTER
-    if(frame.field_geometry.z==0u) return;
-#endif
+    let ranks=fragments[REG_FRAGMENT_HEADER_WORDS-2u];
     let list=fragment_layout();
+    if(ranks!=0u) {
+        // The first pass records physical depth after coverage. Replay only
+        // accepts that surface and uses a separate D32 attachment for rank.
+        let pixel=uint2(position.xy)-list.origin;
+        let address=ranks-list.extent.x*list.extent.y+pixel.y*list.extent.x+pixel.x;
+        if(!(position.z>=0. && position.z<1.)) discard;
+        let bits=asuint(max(0.,position.z));
+        if(fragments[REG_FRAGMENT_HEADER_WORDS-1u]!=0u) {
+            if(fragments[address]!=~bits) discard;
+            // Consecutive positive normal D32 values keep integer ordering
+            // beyond the 24-bit precision of a numeric float conversion.
+            let rank=fragments[ranks+object];
+            return asfloat(0x00800000u+rank);
+        }
+        InterlockedMax(fragments[address],~bits);
+    }
+    if(fragments[2]==0u) return position.z;
+#ifndef VORK_SOFTWARE_RASTER
+    if(frame.field_geometry.z==0u) return position.z;
+#endif
     InterlockedMax(fragments[list.depth(sample,uint2(position.xy),max(frame.sampling.w,1u))],~asuint(position.z));
+    return position.z;
 }
 public VisibilityOutput masked_visibility<P:IProgram>(Varying v, bool front, uint primitive) {
     let descriptor=field_descriptor(v.object);
@@ -85,8 +103,7 @@ public VisibilityOutput masked_visibility<P:IProgram>(Varying v, bool front, uin
         let c=visibility_coverage(v.sample,frame.sampling.w,frame.temporal.xy);
         FieldHit hit;HitSurface point;uint crossing;
         if(!accepted_camera_field<Unspecialized,P>(descriptor,v.object,origin,direction,size,v.position,c.x,c.y,true,false,hit,point,crossing)) discard;
-        opaque_depth(v.sample,point.v.position);
-        return VisibilityOutput(visibility_key(v.object,~crossing),point.v.position.z);
+        return VisibilityOutput(visibility_key(v.object,~crossing),opaque_depth(v.sample,point.v.position,v.object));
     }
 #ifdef VORK_SOFTWARE_RASTER
     v=software_visibility_surface(v.object,primitive,v.position,v.sample);
@@ -94,5 +111,5 @@ public VisibilityOutput masked_visibility<P:IProgram>(Varying v, bool front, uin
     v.primitive=primitive;
     let c=visibility_coverage(v.sample,frame.sampling.w,frame.temporal.xy);
     if (P.coverage ? !program_covers<P>(v,front,c.x,c.y) : !masked_covers(v,front,c.x,c.y)) {discard;}
-    opaque_depth(v.sample,v.position);return VisibilityOutput(visibility_key(v.object,primitive),v.position.z);
+    return VisibilityOutput(visibility_key(v.object,primitive),opaque_depth(v.sample,v.position,v.object));
 }

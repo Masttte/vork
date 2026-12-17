@@ -2477,6 +2477,7 @@ def Mesh "Surface" {{
     let _scope = warnings.enter();
     let mut timing = crate::timing::InstallStages::new(std::time::Instant::now(), "test install");
     InstalledScene::new(
+        vork_slang::CompilerBatch::default().enter(),
         &r, scene, base, outputs, effects, false, false, &BTreeMap::new(),
         Some(false), &Default::default(), &options, &options.opened, &mut timing,
     )?;

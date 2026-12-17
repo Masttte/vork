@@ -268,6 +268,8 @@ void compute(ComputeContext ctx, Inputs inputs) {
         } else if (lane == palette + 1) {
             storeDispatch(SLOT_PUSH_PREP, anyPush != 0 ? groupsFor(max(inputs.body_count, count)) : 0u);
         }
+        // Both subgroups must finish reading the awake flag before the colour mask reuses its slot.
+        GroupMemoryBarrierWithGroupSync();
         flagA[lane] = colourBit;
         GroupMemoryBarrierWithGroupSync();
         for (uint step = 32; step > 0; step >>= 1) {

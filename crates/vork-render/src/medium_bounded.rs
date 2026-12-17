@@ -1200,7 +1200,7 @@ mod sparse_range_tests {
 
     #[test]
     fn amplified_subnormal_sparse_sample_stays_below_certificate()->Result<()> {
-        let abi=vork_slang::Abi {aov_count:0,context:vork_slang::Abi::spec_context(),closure:vork_slang::openpbr_fields()};
+        let abi=vork_slang::Abi::openpbr(0);
         let source="import std.grid; struct Inputs {FloatGrid density;}; MediumCoefficients medium(MediumContext c,Inputs i) {MediumCoefficients m={}; m.absorption=float3(sample_grid(i.density,c.position)*1e38);return m;}";
         let program=vork_slang::Compiler::discover().compile_medium(&abi,source,std::path::Path::new("subnormal-range.slang"),"subnormalrange")?;
         let value=f32::from_bits(7);

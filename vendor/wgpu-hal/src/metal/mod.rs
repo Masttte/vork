@@ -1422,6 +1422,11 @@ pub enum OsType {
 pub static PACKAGED_LIBRARY: std::sync::OnceLock<fn(&str, wgt::ShaderMathMode) -> Option<Result<Vec<u8>, ()>>> =
     std::sync::OnceLock::new();
 
+/// A renderer may rewrite passthrough MSL for the device's GPU architecture (the
+/// `MTLArchitecture` name, for example `applegpu_g14g`) before the packaged-library lookup
+/// and compilation. `None` keeps the source. Used for device-specific compiler workarounds.
+pub static DEVICE_SOURCE: std::sync::OnceLock<fn(&str, &str) -> Option<String>> = std::sync::OnceLock::new();
+
 /// Apply the same argument array specialization as native pipeline creation.
 pub fn specialize_argument_arrays(source: &str, counts: &[(u32, u32)]) -> Result<String, String> {
     crate::metal_shader::specialize_argument_arrays(source, counts)

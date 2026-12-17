@@ -156,7 +156,8 @@ impl Staged<'_> {
         let keys = column(1)
             .get(..*count as usize)
             .context("incomplete committed tile directory")?;
-        let coarse = crate::vdb::tiles::directory(grid.dimensions, keys)?;
+        let coarse = crate::vdb::tiles::directory(grid.dimensions, keys)
+            .with_context(|| format!("sparse directory {} ({count} tiles)", grid.keys))?;
         // Channels are independent: validate and encode them on the worker pool.
         // Errors keep channel order, so the first invalid attribute is reported.
         use rayon::prelude::*;
@@ -189,4 +190,36 @@ impl Staged<'_> {
         }).collect::<Vec<_>>().into_iter().collect::<Result<Vec<_>>>()?;
         Ok(channels.into_iter().flatten().collect())
     }
+}
+
+pub(crate) struct StagedGeneration<'a> {
+    carriers: Vec<(&'a Geometry, Staged<'a>)>,
+    submission: wgpu::SubmissionIndex,
+}
+
+// The presentation pages contain only the declared prefix of grown columns.
+// Record these copies against the live allocation before advancing to the next tick.
+pub(crate) fn stage_generation<'a>(
+    r: &Renderer, compute: &Compute, cursor: &Cursor, scene: &'a Scene,
+    missing: &std::collections::BTreeSet<String>, encoder: &mut wgpu::CommandEncoder,
+) -> Result<StagedGeneration<'a>> {
+    let carriers = carriers(scene, |name| missing.contains(name)).map(|geometry| {
+        Ok((geometry, stage(r, compute, cursor, geometry, |name| missing.contains(name), encoder)?))
+    }).collect::<Result<Vec<_>>>()?;
+    let next = r.device.create_command_encoder(&Default::default());
+    let submission = r.queue.submit([std::mem::replace(encoder, next).finish()]);
+    Ok(StagedGeneration { carriers, submission })
+}
+
+pub(crate) fn finish_generation(
+    r: &Renderer, scene: &Scene, generations: &mut crate::dense::Generations,
+    (key, staged): (crate::compute::ComputeTimeKey, StagedGeneration),
+) -> Result<()> {
+    use rayon::prelude::*;
+    r.wait(Some(staged.submission)).map_err(crate::failure::device)?;
+    let channels = staged.carriers.into_par_iter().map(|(geometry, staged)| {
+        Ok(by_buffer(geometry, staged.decode(scene, true)?).collect::<Vec<_>>())
+    }).collect::<Result<Vec<_>>>()?;
+    generations.insert_sparse(Some(key), channels.into_iter().flatten().collect());
+    Ok(())
 }

@@ -682,6 +682,23 @@
     }
 
     #[test]
+    fn rough_glass_reserves_photons_for_constant_or_bound_dispersion() -> Result<()> {
+        use serde_json::json;
+        for (scale, expected) in [(json!(0), false), (json!(1), true), (json!({"attribute":"dispersion"}), true)] {
+            let scene = scene(json!({"glass":{"inputs":{
+                "transmission_weight":1, "specular_ior":1.62,
+                "transmission_dispersion_scale":scale
+            }}}));
+            let glass = static_openpbr(&scene, "glass")?.0.material;
+            use crate::photon_bounds::CasterModes;
+            assert_eq!(glass.caustic_caster, expected);
+            assert_eq!((CasterModes { refractive: true, reflective: false }).includes(&glass), expected);
+            assert!(!(CasterModes { refractive: false, reflective: true }).includes(&glass));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn pane_candidate_uses_evaluated_opacity() -> Result<()> {
         for (opacity, cutoff, covered) in [
             (0.75, 0.5, true), (0.5, 0.5, true), (0.25, 0.5, false),

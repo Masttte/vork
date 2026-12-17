@@ -62,7 +62,7 @@ mod atomic_contract_tests {
             let identity=(program.key,program.identity.identity.clone());
             if let Some(first)=&first {assert_eq!(first,&identity);} else {first=Some(identity);}
             let _compute=Compute::install(&r,&scene,base,Some(&buffers),&prepared,None,&[],&[],&[],
-                vork_time::Time::integer(24),1.,None,None,None,&[],&Default::default())?;
+                vork_time::Time::integer(24),1.,None,None,None,&[],Default::default(),&Default::default())?;
             let mut result=Vec::new();
             for span in &buffers.bindings["result"].spans {
                 result.extend(read_words(&r,&buffers.storage[span.page as usize],u64::from(span.offset)*4,span.count as usize)?);
@@ -142,7 +142,7 @@ impl Cursor {
     }
 }
 
-fn read_words(
+pub(crate) fn read_words(
     r: &Renderer,
     buffer: &wgpu::Buffer,
     byte_offset: u64,
@@ -639,7 +639,7 @@ fn contiguous_compute_link_eliminates_page_switches_and_unused_atomics() -> Resu
 #[test]
 #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
 fn hidden_particle_collider_catches_particles_without_exposing_to_public_trace() -> Result<()> {
-    let r = crate::test_renderer()?;
+    let mut r = crate::test_renderer()?;
     let base = serde_json::json!({
         "version": 2,
         "buffers": {
@@ -733,7 +733,7 @@ fn hidden_particle_collider_catches_particles_without_exposing_to_public_trace()
     assert!(stuck_count >= 10, "expected particles stuck on hidden floor, got stuck_count={stuck_count}");
 
     // Also verify wildcard trace(..., 255u) stays blind to hidden colliders when both share a ComputeSnapshot.
-    let wild_doc = serde_json::json!({
+    let mut wild_doc = serde_json::json!({
         "version": 2,
         "buffers": {"wild_hits": {"type": "u32", "data": [99, 99, 99]}},
         "geometry": {
@@ -763,23 +763,44 @@ fn hidden_particle_collider_catches_particles_without_exposing_to_public_trace()
         ],
         "render": {"camera": "cam", "resolution": [16, 16], "fps": 24, "duration": 0.2},
     });
-    let mut wild_scene = crate::test_scene(wild_doc, Path::new("."))?;
-    wild_scene.render.settings = vork_scene::Settings::for_test_profile("std/path", Default::default());
-    wild_scene.render.settings.samples = 1;
-    wild_scene.render.settings.disable_denoiser();
-    let wild_installed = r.install(wild_scene, Path::new("."))?;
-    let wild_compute = wild_installed.compute.as_ref().context("missing wild compute")?;
-    let mut wild_frame = wild_installed.create_frame_slot(&r, Default::default())?;
-    wild_frame.submit(&wild_installed, &r, 0.1)?;
-    wild_frame.collect(&r)?;
-    let wild_hits = {
-        let cursor = wild_compute.cursor.lock().unwrap();
-        let mut out = Vec::new();
-        for (buf, offset, bytes) in wild_compute.committed_column(&cursor, "wild_hits")? {
-            out.extend(read_words(&r, buf, offset, (bytes / 4) as usize)?);
+    let store = tempfile::tempdir()?;
+    r.disk_cache = r.disk_cache.clone().rooted(store.path().to_owned());
+    let variant_keys = || -> Result<std::collections::BTreeSet<_>> {
+        let mut keys = std::collections::BTreeSet::new();
+        for entry in std::fs::read_dir(store.path())? {
+            let name = entry?.file_name();
+            if name.to_string_lossy().ends_with(".slang-variant-v1.entry") {
+                keys.insert(name);
+            }
         }
-        out
+        Ok(keys)
     };
-    assert_eq!(wild_hits, vec![1, 0, 1], "wildcard public trace must miss hidden collider while hitting visible mesh: {wild_hits:?}");
+    let mut hidden_keys = None;
+    for visible in [false, true] {
+        wild_doc["nodes"][1]["visible"] = visible.into();
+        let mut wild_scene = crate::test_scene(wild_doc.clone(), Path::new("."))?;
+        wild_scene.render.settings = vork_scene::Settings::for_test_profile("std/path", Default::default());
+        wild_scene.render.settings.samples = 1;
+        wild_scene.render.settings.disable_denoiser();
+        let wild_installed = r.install(wild_scene, Path::new("."))?;
+        let keys = variant_keys()?;
+        assert!(!keys.is_empty(), "expected cached native shader variants");
+        if let Some(previous) = hidden_keys.replace(keys.clone()) {
+            assert_eq!(keys, previous, "changing collider visibility compiled a new variant");
+        }
+        let wild_compute = wild_installed.compute.as_ref().context("missing wild compute")?;
+        let mut wild_frame = wild_installed.create_frame_slot(&r, Default::default())?;
+        wild_frame.submit(&wild_installed, &r, 0.1)?;
+        wild_frame.collect(&r)?;
+        let wild_hits = {
+            let cursor = wild_compute.cursor.lock().unwrap();
+            let mut out = Vec::new();
+            for (buf, offset, bytes) in wild_compute.committed_column(&cursor, "wild_hits")? {
+                out.extend(read_words(&r, buf, offset, (bytes / 4) as usize)?);
+            }
+            out
+        };
+        assert_eq!(wild_hits, [1, u32::from(visible), 1], "floor visible={visible}");
+    }
     Ok(())
 }

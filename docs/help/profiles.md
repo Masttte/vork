@@ -76,7 +76,7 @@ omitted, for example
 <!-- help-example secondary-bounces -->
 {"version":1,"base":"std/path","secondary":{"bounces":6,"diffuse":{"bounces":3},"glossy":{"bounces":4},"transmission":{"bounces":6}}}.
 <!-- /help-example -->
-secondary.indirect_clamp defaults to zero (unclamped).
+secondary.indirect_clamp limits each indirect contribution in scene-linear radiance, independent of view exposure. Zero (the default) disables it.
 Raster accepts total and transmission limits from 0 through 12, and diffuse and
 glossy limits of 0 or 1 (inheriting at most one bounce). Solid glass counts
 entry, internal reflections and exit against the smaller limit. In ray

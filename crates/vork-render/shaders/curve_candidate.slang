@@ -1,6 +1,7 @@
 // Single curve/procedural candidate-decoding primitive for RayQuery and MetalCurveQuery.
 import hit_geometry;
 import vork_constants;
+__exported import candidate_ray;
 #ifdef VORK_NATIVE_CURVES
 import curve_geometry;
 #endif
@@ -49,7 +50,7 @@ public void commit_procedural_candidate<let flags:uint = RAY_FLAG_NONE>(
 // passing a fresh `CurveCrossingState` performs a single-nearest decode.
 public bool decode_curve_candidate<G:IHitGeometry, let flags:uint = RAY_FLAG_NONE>(
         G g, uint record, inout CandidateQuery<flags> query, RayDesc ray,
-        inout CurveCrossingState state, out uint primitive, out float2 barycentrics, out float distance) {
+        inout CurveCrossingState state, out uint primitive, out float2 barycentrics, out float distance, bool hardware_interval=false) {
     primitive = query.CandidatePrimitiveIndex();
     barycentrics = float2(0.);
     distance = ray.TMax;
@@ -65,8 +66,9 @@ public bool decode_curve_candidate<G:IHitGeometry, let flags:uint = RAY_FLAG_NON
         state.pending = -1.;
     } else {
         uint span;
+        let object_ray = candidate_object_ray(query);
         let crossings = curve_procedural_crossings(g, record, primitive,
-            query.CandidateObjectRayOrigin(), query.CandidateObjectRayDirection(), ray.TMin, ray.TMax, span);
+            object_ray.origin, object_ray.direction, ray.TMin, ray.TMax, span);
         state.span = span;
         state.pending = crossings.last.distance < ray.TMax ? crossings.last.distance : -1.;
         state.far_parameter = crossings.last.parameter;
@@ -74,8 +76,13 @@ public bool decode_curve_candidate<G:IHitGeometry, let flags:uint = RAY_FLAG_NON
         parameter = crossings.first.parameter;
         primitive = span;
     }
-#endif
     if (!(distance < ray.TMax)) return false;
+#endif
+#ifdef VORK_METAL_CURVES
+    // The query already tested its original interval. Reconstructed depth
+    // only determines membership when the caller supplies a tighter clip.
+    if (!hardware_interval && !(distance < ray.TMax)) return false;
+#endif
     barycentrics = float2(-2., parameter);
     return true;
 }

@@ -55,6 +55,10 @@ impl Links {
     pub fn has_shadow_filters(&self) -> bool {
         self.shadowed_by.iter().any(|s| !s.all && self.bits(s.mask).iter().any(|&w| w != 0))
     }
+    pub fn illuminates_groups(&self, light: usize, groups: u32) -> bool {
+        let selection = self.illuminates(light);
+        selection.all || self.intersects(selection.mask, groups)
+    }
     pub fn casts_on(&self, light: usize, groups: u32) -> bool {
         let selection = self.shadowed_by(light);
         selection.all || self.intersects(selection.mask, groups)

@@ -58,7 +58,7 @@ def wheel(output, name, version, tag, files, *, source_root=ROOT):
     normalized = name.replace('-', '_')
     info = f'{normalized}-{version}.dist-info'
     files = dict(files)
-    files[f'{info}/METADATA'] = (f'Metadata-Version: 2.4\nName: {name}\nVersion: {version}\nSummary: {PITCH}: the Python SDK\nKeywords: {",".join(KEYWORDS)}\nProject-URL: Homepage, {HOMEPAGE}\nProject-URL: Repository, {SOURCE}\nRequires-Python: >=3.11\nLicense-Expression: LicenseRef-vork-Preview\nLicense-File: LICENSE\nDescription-Content-Type: text/markdown\n' + '\n' + (source_root / 'packages/python/README.md').read_text()).encode()
+    files[f'{info}/METADATA'] = (f'Metadata-Version: 2.4\nName: {name}\nVersion: {version}\nSummary: {PITCH}: the Python SDK\nKeywords: {",".join(KEYWORDS)}\nProject-URL: Homepage, {HOMEPAGE}\nProject-URL: Repository, {SOURCE}\nRequires-Python: >=3.11\nLicense-Expression: MIT OR Apache-2.0\nLicense-File: LICENSE\nDescription-Content-Type: text/markdown\n' + '\n' + (source_root / 'packages/python/README.md').read_text()).encode()
     files[f'{info}/licenses/LICENSE'] = (source_root / 'LICENSE').read_bytes()
     files[f'{info}/WHEEL'] = f'Wheel-Version: 1.0\nGenerator: vork\nRoot-Is-Purelib: true\nTag: py3-none-{tag}\n'.encode()
     files[f'{info}/entry_points.txt'] = b'[console_scripts]\nvork = vork._cli:main\n'

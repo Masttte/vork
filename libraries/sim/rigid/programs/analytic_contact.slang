@@ -156,10 +156,6 @@ struct Simplex {
     float3 b[4]; // support on core B
 };
 
-void simplexClosest1(inout Simplex s, out float3 v, out float3 pa, out float3 pb) {
-    v = s.w[0]; pa = s.a[0]; pb = s.b[0];
-}
-
 void simplexClosest2(inout Simplex s, out float3 v, out float3 pa, out float3 pb) {
     float3 ab = s.w[1] - s.w[0];
     float denom = dot(ab, ab);

@@ -4,6 +4,9 @@ use glam::{Mat4, Vec3};
 #[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize)]
 pub struct Orthographic {
     pub height: f32,
+    /// Explicit horizontal extent for preview grids with non-square pixels.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub width: Option<f32>,
 }
 
 #[derive(Clone, Copy, Debug, Default, serde::Serialize)]
@@ -18,8 +21,9 @@ pub struct CameraRecord {
     pub image_size: [u32; 2],
     #[serde(skip_serializing_if = "Option::is_none")]
     pub orthographic: Option<Orthographic>,
+    /// Metres per packed depth count at this frame’s nominal camera sample.
     #[serde(skip)]
-    pub(crate) depth_unit_m: f32,
+    pub depth_unit_m: f32,
 }
 impl CameraRecord {
     pub(crate) fn new(
@@ -58,10 +62,27 @@ impl CameraRecord {
             t: std::array::from_fn(|row| cv[row][3]),
             dist: Some([0.; 5]),
             image_size,
-            orthographic: height.map(|height| Orthographic { height }),
+            orthographic: height.map(|height| Orthographic { height, width: None }),
             depth_unit_m: far / 65535.,
         }
     }
+    pub(crate) fn with_preview_film(mut self, film: Option<[u32; 2]>, projection: Mat4, stock: bool) -> Self {
+        if let Some([fw, fh]) = film && let Some(ortho) = &mut self.orthographic {
+            let [w, h] = self.image_size;
+            let width = 2. / projection.x_axis.x;
+            let distinct = if stock {
+                u64::from(fw) * u64::from(h) != u64::from(fh) * u64::from(w)
+            } else {
+                // Independent axes: reconstruct the span from the consumer's pixel pitch.
+                width != (ortho.height / h as f32) * w as f32
+            };
+            if distinct {
+                ortho.width = Some(width);
+            }
+        }
+        self
+    }
+
     pub(crate) fn into_value(self) -> serde_json::Value {
         serde_json::to_value(self).expect("camera numbers are finite")
     }

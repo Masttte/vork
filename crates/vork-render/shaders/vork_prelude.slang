@@ -5,6 +5,7 @@
 // t/b registers, Metal [[buffer(n)]]; textures t, [[texture(n)]]; samplers s), which is
 // wgpu-hal's per-stage counter for the forward and depth layouts (native::tests).
 import vork_constants;
+import geometry_scale;
 import variant;
 import vork_visibility;
 import vork_sampling;
@@ -13,7 +14,7 @@ import vork_sampling;
 // shadow_links: caster mask/all, receiver-link enable; w is reserved.
 // sampling: x/y are sampling-table offsets (render samples, motion taps); z is the visibility film-offset table;
 // w is the visibility samples per exposure sample (0 outside decoupled colour).
-struct Frame { float4x4 vp; float4x4 light_vp; float4 eye; float4 background; float4 radiance; float4 params; float4 flags; float4x4 previous_vp; float4x4 next_vp; float4x4 inverse_vp; float4x4 view; float4 ao; float4 projection; float4 lens; float4 aperture; float4 temporal; float4 environment; float4x4 environment_rotation; float4 environment_color; float4 environment_mean; float4 scene; uint4 shadow_links; uint4 integrator; uint4 sampling; uint4 environment_links; uint4 medium; float4 display; float4 post; float4x4 composite_projection; float4 composite_optics; float4 composite_sensor; float4 composite_shutter; float4 composite_step; float4 camera_sample; uint4 camera_program; uint4 field_geometry; float4 clay_key; float4 clay_fill; float4 clay_surface; float4 photon_aperture; };
+struct Frame { float4x4 vp; float4x4 light_vp; float4 eye; float4 background; float4 radiance; float4 params; float4 flags; float4x4 previous_vp; float4x4 next_vp; float4x4 inverse_vp; float4x4 view; float4 ao; float4 projection; float4 lens; float4 aperture; float4 temporal; float4 environment; float4x4 environment_rotation; float4 environment_color; float4 environment_mean; float4 scene; uint4 shadow_links; uint4 integrator; uint4 sampling; uint4 environment_links; uint4 medium; float4 display; float4 post; float4x4 composite_projection; float4 composite_optics; float4 composite_sensor; float4 composite_shutter; float4 composite_step; float4 camera_sample; uint4 camera_program; uint4 field_geometry; float4 clay_key; float4 clay_fill; float4 clay_surface; float4 photon_aperture; float4 preview_film; };
 // Subtract the eye before projection: the z/w cancellation in a combined
 // world-to-clip matrix is amplified when device depth is converted to metres.
 bool camera_needs_relative_clip(Frame f) {
@@ -178,6 +179,14 @@ float screen_next_float(float value,bool up) {
     return asfloat(asuint(value)+(increasing ? 1u : 0xffffffffu));
 }
 
+float4 ray_segment_from_delta(float3 delta,bool doubled,float3 empty_direction) {
+    let scale=geometry_component_scale(delta);
+    if(!(scale>0.)) {return float4(empty_direction,0.);}
+    let scaled=delta/scale;
+    let scaled_len=length(scaled);
+    let len=(doubled ? 2. : 1.)*scale*scaled_len;
+    return float4(scaled/scaled_len,isfinite(len) ? len : REG_FP32_MAX);
+}
 // Overflow-free Euclidean segment (unit direction, finite distance) between
 // finite endpoints `a` and `b`. Avoids length() squaring overflow above ~1.8e19
 // and endpoint subtraction overflow above FLT_MAX/2.
@@ -188,12 +197,7 @@ float4 finite_ray_segment(float3 a,float3 b) {
         delta=b*.5-a*.5;
         doubled=true;
     }
-    let scale=max(abs(delta.x),max(abs(delta.y),abs(delta.z)));
-    if(!(scale>0.) || !isfinite(scale)) {return float4(0.);}
-    let scaled=delta/scale;
-    let scaled_len=length(scaled);
-    let len=(doubled ? 2. : 1.)*scale*scaled_len;
-    return float4(scaled/scaled_len,isfinite(len) ? len : REG_FP32_MAX);
+    return ray_segment_from_delta(delta,doubled,float3(0.));
 }
 float finite_distance(float3 a,float3 b) {
     return finite_ray_segment(a,b).w;
@@ -209,20 +213,18 @@ float4 surface_ray_connection(float3 origin,float3 world,float3 direction,float 
         delta=direction*(distance*.5)-(origin*.5-world*.5);
         doubled=true;
     }
-    let scale=max(abs(delta.x),max(abs(delta.y),abs(delta.z)));
-    if(!(scale>0.) || !isfinite(scale)) {return float4(direction,0.);}
-    let scaled=delta/scale;
-    let scaled_len=length(scaled);
-    let remaining=(doubled ? 2. : 1.)*scale*scaled_len;
-    return float4(scaled/scaled_len,isfinite(remaining) ? remaining : REG_FP32_MAX);
+    return ray_segment_from_delta(delta,doubled,direction);
 }
 // PBRT's interval origin construction: leave the position uncertainty box
 // along the geometric normal, then round each moved component away from it.
 // No distance in scene units is introduced. Non-unit normals are supported.
 float3 surface_ray_origin(float3 world,float3 error,float3 geometric,float3 direction) {
-    let scale=max(abs(geometric.x),max(abs(geometric.y),abs(geometric.z)));
-    if (!(scale>0.) || !isfinite(scale)) {return world;}
-    let n=geometric/scale;
+    let scale=geometry_component_scale(geometric);
+    if (!(scale>0.)) {return world;}
+    var n=geometric/scale;
+    // Keep the dominant component at one as the error is projected. A
+    // larger component could shrink a normal FP32 error into the flush range.
+    if (any(abs(n)>1.)) {n/=geometry_component_scale(n);}
     let raw_amount=dot(abs(n)/dot(n,n),error);
     let amount=isfinite(raw_amount) && raw_amount<REG_FP32_MAX ? screen_next_float(raw_amount,true) : REG_FP32_MAX;
     let offset=n*amount*select(dot(n,direction)>=0.,1.,-1.);
@@ -308,15 +310,16 @@ float3 screen_geometric_normal(Texture2D<float4> receivers,int2 pixel,float3 pos
             let tap=receivers.Load(int3(p,0));if(tap.w>=1.) {continue;}
             let point=tap.xyz;
             let d=(point-position)*float(side);
-            let scale=max(abs(d.x),max(abs(d.y),abs(d.z)));
+            if (!all(isfinite(d))) {continue;}
+            let scale=geometry_component_scale(d);
             let distance=scale==0. ? 0. : scale*length(d/scale);
             if (!found || distance<best_length) {best=d;best_length=distance;found=true;}
         }
-        let scale=max(abs(best.x),max(abs(best.y),abs(best.z)));
+        let scale=geometry_component_scale(best);
         if (!found || scale==0.) {return shading;}
         tangents[axis]=best/scale;
     }
-    let g=cross(tangents[0],tangents[1]);let scale=max(abs(g.x),max(abs(g.y),abs(g.z)));
+    let g=cross(tangents[0],tangents[1]);let scale=geometry_component_scale(g);
     if (scale==0.) {return shading;}
     let n=normalize(g/scale);return select(dot(n,shading)>=0.,n,-n);
 }

@@ -26,7 +26,7 @@ uint authored_primitive_id(Object object, uint primitive, uint strand, Structure
     let row = object.reserved + REG_OBJECT_HEADER_WORDS;
     if (object.padding.x == REG_PRIMITIVE_ID_AFFINE) return words[row] + primitive;
     if (object.padding.x == REG_PRIMITIVE_ID_POINT) return primitive / max(words[row],1u);
-    return words[row + primitive];
+    return words[words[row] + primitive];
 }
 // Matrices in the WGSL convention (Slang row i = WGSL column i), so mul(v,m) = M*v.
 float4x4 affine_matrix(float4 rows[3]) {return transpose(float4x4(rows[0],rows[1],rows[2],float4(0.,0.,0.,1.)));}

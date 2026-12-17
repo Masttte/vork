@@ -262,7 +262,7 @@ pub(crate) fn admit_camera(
             let optics=s.nodes[camera.node].camera.as_ref().context("installed camera optics")?;
             spatial_lighting &= camera.standard_camera && camera.unit_weight && !camera.spectral
                 && !camera.sensor && !animated.contains_key(&camera.material)
-                && optics.calibration(iw as f32/ih as f32)?.is_some_and(|c|c[2][0]==0.);
+                && optics.calibration(settings.camera_aspect())?.is_some_and(|c|c[2][0]==0.);
         }
     }
     // The reconstruction mask assumes fixed installed light slots.
@@ -489,6 +489,14 @@ fn evaluation_limit(limits: &wgpu::Limits,materials:u32,words:u32) -> u64 {
     (binding.saturating_sub(u64::from(materials) * CAMERA_BIN_BYTES)/16)
         .min(u64::from(evaluation_page_capacity(limits, words)) * u64::from(EVALUATION_PAGES))
         .min(u64::from(u32::MAX))
+}
+/// Opaque visibility can shade one receiver per sample. A transparent surface
+/// can shade the same samples again while retaining the receiver behind it.
+/// Deeper overlaps can exceed the estimate and report their actual demand.
+fn per_sample_evaluation_estimate(pixels: u64, samples: u32, transparent: bool) -> u64 {
+    let front = if transparent { samples.max(VISIBILITY_SLOTS) } else { 0 };
+    let records = pixels * (u64::from(samples) + u64::from(front));
+    records + records / EVALUATION_ESTIMATE_HEADROOM
 }
 /// Retained evaluations a band reserves before any frame reports demand: a
 /// content estimate (slots, or per-sample content) bounded by the band
@@ -1509,9 +1517,16 @@ fn classification(r: &Renderer, pipelines: &CachedPipelines, recipes: &[CameraRe
     recipes.iter().map(|recipe| recipe.build_in(&r.compiler, pipelines, &layout)).collect()
 }
 
+struct TieReplay {
+    depth: wgpu::TextureView,
+    enable: wgpu::Buffer,
+}
+
 /// A view's transparent fragment lists (decoupled_fragment_region.slang).
 /// Successive regions and sample batches reuse the same records and list heads.
 pub(crate) struct Fragments {
+    replay: Option<TieReplay>,
+    list_bytes: u64,
     pub(crate) buffer: wgpu::Buffer,
     /// Visibility group 2 over the list, for transparent draws' fragment stage.
     pub(crate) bind: Option<wgpu::BindGroup>,
@@ -1561,9 +1576,9 @@ fn fragment_list_bytes(pixels:u64,samples:u32,transparent:bool,fields:bool)->u64
     if transparent {u64::from(MERGE_BATCH.min(samples))*pixels*if fields {8} else {4}} else {0}
 }
 
-fn fragment_storage(extent: [u32; 2], head: u64, demands: &[u32; FRAGMENT_NODES],
+fn fragment_storage(extent: [u32; 2], head: u64, replay: bool, demands: &[u32; FRAGMENT_NODES],
     preferred: u64, limit: u64) -> Result<(Vec<FragmentRegion>, u64)> {
-    if head == 0 {
+    if head == 0 && !replay {
         return Ok((vec![FragmentRegion { node:0, origin:[0,0], extent, capacity:0 }], FRAGMENT_HEADER));
     }
     let mut pending = vec![(0, [0, 0], extent)];
@@ -1571,9 +1586,9 @@ fn fragment_storage(extent: [u32; 2], head: u64, demands: &[u32; FRAGMENT_NODES]
     let mut bytes = FRAGMENT_HEADER;
     while let Some((node, origin, size)) = pending.pop() {
         let pixels = u64::from(size[0]) * u64::from(size[1]);
-        let heads = FRAGMENT_HEADER + pixels * head;
-        let demand = u64::from(demands[node]);
-        let records = (2 * pixels).max(demand);
+        let heads = FRAGMENT_HEADER + pixels * (head + if replay { 4 } else { 0 });
+        let demand = if head == 0 { 0 } else { u64::from(demands[node]) };
+        let records = if head == 0 { 0 } else { (2 * pixels).max(demand) };
         let desired = heads + records * FRAGMENT_RECORD;
         let axis = usize::from(size[1] > size[0]);
         if desired > preferred && node * 2 + 2 < FRAGMENT_NODES && size[axis] >= 2 * TILE {
@@ -1596,7 +1611,7 @@ fn fragment_storage(extent: [u32; 2], head: u64, demands: &[u32; FRAGMENT_NODES]
                 format_args!("{}x{} region with {demand} measured records needs {} bytes",size[0],size[1],heads+demand*FRAGMENT_RECORD),
                 format_args!("{limit} bytes"), "reduce overlapping transparent geometry or resolution").into());
         }
-        let capacity = u32::try_from((allocation - heads) / FRAGMENT_RECORD)?;
+        let capacity = if head == 0 { 0 } else { u32::try_from((allocation - heads) / FRAGMENT_RECORD)? };
         bytes = bytes.max(heads + u64::from(capacity) * FRAGMENT_RECORD);
         regions.push(FragmentRegion { node, origin, extent:size, capacity });
     }
@@ -1604,7 +1619,7 @@ fn fragment_storage(extent: [u32; 2], head: u64, demands: &[u32; FRAGMENT_NODES]
 }
 
 impl Fragments {
-    pub(crate) fn new(s: &InstalledScene, r: &Renderer, [w, h]: [u32; 2], samples: u32, sampling:&Sampling, deforms:&[Option<EvaluatedGeometry>]) -> Result<Self> {
+    pub(crate) fn new(s: &InstalledScene, r: &Renderer, [w, h]: [u32; 2], samples: u32, sampling:&Sampling, ranks: &[u32], deforms:&[Option<EvaluatedGeometry>]) -> Result<Self> {
         let d = &r.device;
         let explicit_depth = s.plan.transparent && (s.pipelines.field_controls || s.pipelines.software_raster);
         let heads_per_pixel = fragment_list_bytes(1, samples, s.plan.transparent, explicit_depth);
@@ -1618,13 +1633,28 @@ impl Fragments {
         let preferred = (memory / FRAGMENT_MEMORY_SHARE).max(minimum).min(limit);
         let mut demands = s.reservations.fragment_regions;
         demands[0] = demands[0].max(s.reservations.transparent_fragments);
-        let (regions, bytes) = fragment_storage([w,h], heads_per_pixel, &demands, preferred, limit)?;
+        // The table and one sample of nearest depths live after the list storage.
+        // Keep the existing object and indirect instance indices in both passes.
+        let rank_bytes = std::mem::size_of_val(ranks) as u64;
+        let available = limit.saturating_sub(rank_bytes);
+        let (regions, list_bytes) = fragment_storage([w,h], heads_per_pixel, !ranks.is_empty(),
+            &demands, preferred.min(available), available)?;
+        let bytes = list_bytes + rank_bytes;
         let buffer = gpu_memory::buffer(d, &wgpu::BufferDescriptor {
             label: Some("transparent fragments"),
             size: bytes,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
+        let replay = if ranks.is_empty() { None } else {
+            let base = u32::try_from(list_bytes / 4)?;
+            r.queue.write_buffer(&buffer, FRAGMENT_HEADER - 8, bytemuck::bytes_of(&base));
+            r.queue.write_buffer(&buffer, list_bytes, bytemuck::cast_slice(ranks));
+            let depth = s.transients.target(d, "visibility rank", w, h, 1, wgpu::TextureFormat::Depth32Float,
+                wgpu::TextureUsages::RENDER_ATTACHMENT).create_view(&Default::default());
+            let enable = gpu_memory::buffer_init(d, "rank replay", bytemuck::bytes_of(&1u32), wgpu::BufferUsages::COPY_SRC);
+            Some(TieReplay { depth, enable })
+        };
         let metadata = |region: &FragmentRegion| region.metadata([w, h]);
         r.queue.write_buffer(&buffer, FRAGMENT_METADATA_OFFSET, bytemuck::bytes_of(&metadata(&regions[0])));
         let origins = (regions.len() > 1).then(|| {
@@ -1648,7 +1678,7 @@ impl Fragments {
                 entry(3,sampling.passes.as_entire_binding()),
             ]})
         });
-        Ok(Self { buffer, bind, geometry, explicit_depth, regions, origins })
+        Ok(Self { buffer, bind, geometry, explicit_depth, regions, origins, replay, list_bytes })
     }
 
 }
@@ -1956,7 +1986,7 @@ impl View {
             for band in 0..packet_count {
                 let work=with_packet_halo(band_range(h,packet_rows,band),h,packet_halo);
                 for (first,count) in merge_batches(samples,layers) {
-                    blocks.extend_from_slice(bytemuck::cast_slice(&[first,count,samples,storage_pixels as u32,work.start,0,0,0]));
+                    blocks.extend_from_slice(bytemuck::cast_slice(&[first,count,samples,storage_pixels as u32,work.start,work.end,0,0]));
                     blocks.resize(blocks.len().next_multiple_of(sampling.stride as usize),0);
                 }
             }
@@ -2045,8 +2075,7 @@ impl View {
         let demand=s.reservations.shading_evaluations;
         // The estimate includes headroom for rows holding more than an even share.
         let content=if implicit_slots {slot_records} else if installed.per_sample {
-            let records=pixels*(u64::from(samples)+if s.plan.transparent {u64::from(VISIBILITY_SLOTS)} else {0});
-            records+records/EVALUATION_ESTIMATE_HEADROOM
+            per_sample_evaluation_estimate(pixels, samples, s.plan.transparent)
         } else {0};
         #[cfg(test)]
         let content=r.evaluation_estimate.unwrap_or(content);
@@ -2347,8 +2376,7 @@ pub(crate) fn visibility(encoder: &mut wgpu::CommandEncoder, f: &crate::view::Vi
 fn visibility_packet(encoder:&mut wgpu::CommandEncoder,f:&crate::view::ViewState,r:&Renderer,segments:&mut crate::command_finish::Segments,packet:u32)->Result<()> {
     let v=f.decoupled.as_ref().context("packet visibility resources")?;
     let work=if v.packets {v.work_rows(packet)} else {0..v.extent[1]};
-    let first_row=work.start;
-    let rows=work.end-work.start;
+
     if !v.direct_keys {
         encoder.clear_buffer(&v.slots, 0, Some(v.listed));
         encoder.copy_buffer_to_buffer(&v.overflow, 8, &v.slots, v.listed, 4);
@@ -2360,7 +2388,6 @@ fn visibility_packet(encoder:&mut wgpu::CommandEncoder,f:&crate::view::ViewState
     // visibility keys when present. Packet visibility belongs to shade.
     let metal_timing = !v.packets && r.adapter_info.backend == wgpu::Backend::Metal;
     if metal_timing { timing::boundary(r, encoder, &f.queries, timing::query("visibility")); }
-    let width = v.extent[0];
     if f.sample_index == 0 && packet == 0 {
         encoder.clear_buffer(&v.fragments.buffer, FRAGMENT_COUNTS_OFFSET, Some(FRAGMENT_NODES as u64 * 4));
     }
@@ -2376,8 +2403,14 @@ fn visibility_packet(encoder:&mut wgpu::CommandEncoder,f:&crate::view::ViewState
         }
         let [left, top] = region.origin;
         let [rw, rh] = region.extent;
-        let bounds = if v.packets { [0, first_row, width, rows] } else { [left, top, rw, rh] };
-        visibility_region(encoder, f, r, segments, v, packet, bounds, region.heads(),
+        // Retained keys cover the entire region on packet zero. Other
+        // visibility passes only need the intersection with this packet.
+        let start = top.max(work.start);
+        let rows = (top + rh).min(work.end).saturating_sub(start);
+        let retained = v.packets && v.passes.len() as u32 <= MERGE_BATCH;
+        if rows == 0 && !(retained && packet == 0) { continue; }
+        let bounds = if retained { [left, top, rw, rh] } else { [left, start, rw, rows] };
+        visibility_region(encoder, f, r, segments, v, packet, bounds, region, rows,
             index == 0, index + 1 == v.fragments.regions.len(), metal_timing);
     }
     if metal_timing && v.direct_keys { timing::boundary(r, encoder, &f.queries, timing::query("visibility") + 1); }
@@ -2412,7 +2445,7 @@ fn fragment_clear(r: &Renderer) -> &wgpu::RenderPipeline {
 fn visibility_region(
     encoder: &mut wgpu::CommandEncoder, f: &crate::view::ViewState, r: &Renderer,
     segments: &mut crate::command_finish::Segments, v: &View, packet: u32,
-    [left, top, width, rows]: [u32; 4], heads: u64, first_region: bool, last_region: bool, metal_timing: bool,
+    [left, top, width, rows]: [u32; 4], region: &FragmentRegion, merge_rows: u32, first_region: bool, last_region: bool, metal_timing: bool,
 ) {
     let passes = v.passes.len() as u32;
     // In a one-batch packet view every opaque sample has its own texture layer.
@@ -2425,10 +2458,18 @@ fn visibility_region(
         // overflow of all regions and exposures until the frame is collected.
         let reset_demand = f.sample_index == 0 && first_region && index == 0;
         encoder.clear_buffer(&v.fragments.buffer, 0, Some(if reset_demand { 8 } else { 4 }));
-        if heads < v.fragments.buffer.size() {encoder.clear_buffer(&v.fragments.buffer, heads, None);}
+        let heads = region.heads();
+        if heads < v.fragments.list_bytes {
+            encoder.clear_buffer(&v.fragments.buffer, heads, Some(v.fragments.list_bytes - heads));
+        }
         let render_layers = if retained_keys && packet != 0 { 0 } else { count };
         for layer in 0..render_layers {
             let sample = first + layer;
+            // The batch clear already reset the first layer's depth plane.
+            if layer != 0 && v.fragments.replay.is_some() {
+                let bytes = 4 * u64::from(region.extent[0]) * u64::from(region.extent[1]);
+                encoder.clear_buffer(&v.fragments.buffer, v.fragments.list_bytes - bytes, Some(bytes));
+            }
             let clear_region = v.fragments.origins.is_some();
             let mut color = color_attachment(&v.keys[layer as usize], wgpu::Color::TRANSPARENT);
             if clear_region { color.ops.load = wgpu::LoadOp::Load; }
@@ -2439,7 +2480,7 @@ fn visibility_region(
                 timestamp_writes: (!v.packets && !metal_timing && first_region && sample == 0).then(|| wgpu::RenderPassTimestampWrites {
                     query_set: &f.queries,
                     beginning_of_pass_write_index: Some(timing::query("visibility")),
-                    end_of_pass_write_index: v.direct_keys.then(|| timing::query("visibility")+1),
+                    end_of_pass_write_index: (v.direct_keys && v.fragments.replay.is_none()).then(|| timing::query("visibility")+1),
                 }),
                 occlusion_query_set: None,
                 multiview_mask: None,
@@ -2451,6 +2492,26 @@ fn visibility_region(
                 if let Some(bundle)=v.transparent_passes.get(sample as usize) {pass.execute_bundles(std::iter::once(bundle));}
             }
             drop(pass);
+            if let Some(replay) = &v.fragments.replay {
+                encoder.copy_buffer_to_buffer(&replay.enable, 0, &v.fragments.buffer, FRAGMENT_HEADER - 4, 4);
+                let mut color = color_attachment(&v.keys[layer as usize], wgpu::Color::TRANSPARENT);
+                color.ops.load = wgpu::LoadOp::Load;
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("opaque placement order"),
+                    color_attachments: &[Some(color)],
+                    depth_stencil_attachment: Some(depth_attachment(&replay.depth, false, true)),
+                    timestamp_writes: (!v.packets && !metal_timing && last_region && sample == 0 && v.direct_keys)
+                        .then(|| wgpu::RenderPassTimestampWrites {
+                            query_set: &f.queries, beginning_of_pass_write_index: None,
+                            end_of_pass_write_index: Some(timing::query("visibility")+1),
+                        }),
+                    occlusion_query_set: None, multiview_mask: None,
+                });
+                if scissored { pass.set_scissor_rect(left, top, width, rows); }
+                pass.execute_bundles(std::iter::once(&v.passes[sample as usize]));
+                drop(pass);
+                encoder.clear_buffer(&v.fragments.buffer, FRAGMENT_HEADER - 4, Some(4));
+            }
             if let Some(bundle)=v.transparent_passes.get(sample as usize).filter(|_|v.fragments.explicit_depth) {
                 let mut pass=encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label:Some("transparent visibility"),
@@ -2462,7 +2523,7 @@ fn visibility_region(
                 pass.execute_bundles(std::iter::once(bundle));
             }
         }
-        if v.direct_keys {continue;}
+        if v.direct_keys || merge_rows == 0 {continue;}
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("decoupled merge"),
             timestamp_writes: (!v.packets && last_region && first + count == passes).then(|| wgpu::ComputePassTimestampWrites {
@@ -2473,7 +2534,7 @@ fn visibility_region(
         });
         pass.set_pipeline(&v.merge_pipeline);
         pass.set_bind_group(0, &v.merge, &[(packet*v.passes.len().div_ceil(v.keys.len()) as u32+index as u32)*v.stride]);
-        pass.dispatch_workgroups(width.div_ceil(TILE), rows.div_ceil(TILE), 1);
+        pass.dispatch_workgroups(width.div_ceil(TILE), merge_rows.div_ceil(TILE), 1);
         drop(pass);
         if passes > MERGE_BATCH {
             crate::command_finish::submission_boundary(r, encoder, segments);
@@ -3276,17 +3337,23 @@ mod tests {
         let mut demands = [0; super::FRAGMENT_NODES];
         demands[0] = u32::MAX;
         demands[1] = u32::MAX;
-        let (regions, bytes) = super::fragment_storage(extent, head, &demands, 512 << 20, 2 << 30).unwrap();
+        let (regions, bytes) = super::fragment_storage(extent, head, false, &demands, 512 << 20, 2 << 30).unwrap();
         assert_eq!(regions.iter().map(|r|r.node).collect::<Vec<_>>(), [3,4,2]);
         assert!(bytes <= 512 << 20);
         let mut small = [0; super::FRAGMENT_NODES];
         small[0] = 9000;
-        let (regions, bytes) = super::fragment_storage([1,1], head, &small, 128 << 10, 2 << 20).unwrap();
+        let (regions, bytes) = super::fragment_storage([1,1], head, false, &small, 128 << 10, 2 << 20).unwrap();
         assert_eq!(regions[0].capacity, 9000);
         assert!(bytes <= 2 << 20);
-        let (opaque, bytes) = super::fragment_storage(extent, 0, &demands, 512 << 20, 2 << 30).unwrap();
+        let (opaque, bytes) = super::fragment_storage(extent, 0, false, &demands, 512 << 20, 2 << 30).unwrap();
         assert_eq!(opaque[0].capacity, 0);
         assert_eq!(bytes, super::FRAGMENT_HEADER);
+        let (regions, bytes) = super::fragment_storage([1024,1024], 0, true, &demands, 2 << 20, 2 << 20).unwrap();
+        assert!(bytes <= 2 << 20);
+        for region in regions {
+            assert_eq!(region.capacity, 0);
+            assert!(region.heads() + 4 * u64::from(region.extent[0]) * u64::from(region.extent[1]) <= bytes);
+        }
 
     }
 
@@ -3995,9 +4062,10 @@ mod tests {
         let budget=evaluation_budget(&limits,23<<30,8,0);
         let pixels=1920u64*1080;
         let slots=pixels*u64::from(VISIBILITY_SLOTS)+pixels;
-        let content=pixels*(64+u64::from(VISIBILITY_SLOTS));
+        let estimate=per_sample_evaluation_estimate(pixels,64,true);
+        assert!(estimate >= pixels*64*2, "a sampled front and its sampled receiver");
+        assert!(per_sample_evaluation_estimate(pixels,64,false) < pixels*64*2);
         // Bands split the content with headroom; a full band's share fits the budget.
-        let estimate=content+content/EVALUATION_ESTIMATE_HEADROOM;
         let (bands,rows)=shading_bands(estimate,budget,1080);
         let share=(estimate*u64::from(rows)).div_ceil(1080);
         assert!(share<=budget,"{bands} bands of {rows} rows");
@@ -4148,6 +4216,28 @@ mod tests {
         let (bands,banded)=render(&r)?;
         assert!(bands>=3,"{bands} bands");
         crate::test_linear::assert_linear_eq(&expected,&banded);
+        Ok(())
+    }
+    #[test]
+    #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
+    fn sampled_transparent_front_and_receiver_fit_the_first_submission() -> Result<()> {
+        let r = crate::test_renderer()?;
+        let scene = vork_scene::v2::from_test_value(serde_json::json!({
+            "version":2, "render":{"resolution":[32,32],"settings":{"integrator":"raster","samples":8,"fast_gi":null}},
+            "buffers":{"p":{"type":"vec3","data":[[-8,-8,0],[8,-8,0],[0,8,0]]}},
+            "geometry":{"face":{"attributes":{"POSITION":"p"}}},
+            "programs":{"paint":{"source":"struct Inputs {float opacity = 1.;}; Closure surface(ShadingContext ctx, Inputs i) { Closure c={}; c.base_color=float3(.5); c.geometry_opacity=i.opacity; return c; }"}},
+            "materials":{"rear":{"program":"paint"},"front":{"program":"paint","opacity":"transmittance","inputs":{"opacity":0.5}}},
+            "nodes":[{"type":"camera","translation":[0,0,4],"material":{"program":"std/camera","inputs":{"projection":"ortho","ortho_scale":2}}},
+                     {"type":"mesh","geometry":"face","materials":["rear"]},
+                     {"type":"mesh","geometry":"face","materials":["front"],"translation":[0,0,1]}]
+        }))?;
+        let mut installed = r.install(scene, std::path::Path::new("."))?;
+        // Isolate evaluation capacity from the independent fragment-list reservation.
+        installed.reservations.transparent_fragments = 32 * 32 * 8;
+        let mut frame = installed.create_frame_slot(&r, crate::ReadbackPrecision::Float)?;
+        frame.submit(&installed, &r, 0.)?;
+        frame.collect(&r)?;
         Ok(())
     }
     /// Constant table glass has visibility-dependent per-sample work even when

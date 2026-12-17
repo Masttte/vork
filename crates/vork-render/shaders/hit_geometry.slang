@@ -8,6 +8,7 @@ public bool field_primitive(uint primitive) {
 }
 // Shared current-pose hit geometry; no material or surface evaluation.
 import vork_constants;
+import geometry_scale;
 import frame;
 import curve_raster;
 import stream;
@@ -525,7 +526,7 @@ public struct SolidExit { public float distance; public float3 normal; public bo
 // Normalize geometry before products so equivalent object/local scales do not
 // overflow or underflow a boundary normal.
 public float3 exit_unit(float3 v) {
-    let scale=max(abs(v.x),max(abs(v.y),abs(v.z)));
+    let scale=geometry_component_scale(v);
     return scale>0. ? normalize(v/scale) : float3(0.);
 }
 public float3 exit_edge(float3 a,float3 b) {

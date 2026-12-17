@@ -287,6 +287,14 @@ compilation (`MTLMathMode::Safe` + `MTLMathFloatingPointFunctions::Precise`)
 and material batch partitioning, rather than scanning leading `#pragma` lines
 of MSL source text. Regression: `metal::device::compute_pipeline_tests::passthrough_safe_math_policy_applies_without_leading_pragmas`. Remove when upstream exposes per-module `MTLCompileOptions` math settings on passthrough shaders.
 
+Local patch: `src/metal/{mod,device}.rs` `DEVICE_SOURCE` lets the renderer rewrite
+passthrough MSL for the device's `MTLArchitecture` name before the packaged-library
+lookup and compilation (`compile_passthrough_msl`, the one path every passthrough
+library takes). vork uses it to keep the dense-field march a call on Apple M1/M2-family
+GPUs (#6664; vork-slang `metal_source::for_architecture`, which carries the tests).
+Remove when Apple's G14 compiler no longer miscompiles the inlined march, or vork
+drops the workaround.
+
 Local patch (diagnostic, opt-in): `src/vulkan/instance.rs` enables
 `VK_EXT_debug_utils` when `VORK_VK_STATS_LOG` is set (without enabling
 `InstanceFlags::DEBUG` shader debug instrumentation) and `src/vulkan/device.rs`

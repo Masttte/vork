@@ -297,7 +297,7 @@ pub(crate) fn upload(import: &mut import::GeometryUpload<'_>, cloud: &Cloud) -> 
             points.extend(cloud.scales[i]);points.push(0.);points.extend(cloud.rotations[i]);
             for column in &cloud.harmonics {points.extend(column[i]);}
         }
-        crate::procedural_points::upload_chunk(import,crate::procedural_points::Primitive::Gaussian,first as u32,(end-first) as u32,cloud.metadata.count,stride,&offsets,&points,&aabbs,lo,hi)?;
+        crate::procedural_points::upload_chunk(import,crate::procedural_points::Primitive::Gaussian,first as u32,(end-first) as u32,stride,&offsets,&points,&aabbs,lo,hi)?;
     }
     // Storage chunks share the capture's generated-coordinate domain.
     for draw in &mut import.draws[first_draw..] {draw.generated_bounds=(*import.min,*import.max);}

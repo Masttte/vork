@@ -5,7 +5,7 @@
 
 use super::layout::{
     MARKER_ADMIT_CAMERA, MARKER_ADMIT_CATCHER, MARKER_CAMERA_BOUNDARY, MARKER_RECORD_LIT,
-    MARKER_REFILL_CAMERA, MARKER_RESET_ROUND, MARKER_RESUME_LIT, MARKER_WALK_EXIT,
+    MARKER_FINALIZE_PHOTONS, MARKER_REFILL_CAMERA, MARKER_RESET_ROUND, MARKER_RESUME_LIT, MARKER_WALK_EXIT,
     MARKER_WALK_EXIT_AUTHORED, MARKER_WALK_EXIT_OPTICS, MARKER_WALK_EXIT_PHOTON_GATHER, MARKER_WALK_EXIT_SOURCES, QUEUE_ATTENUATE, QUEUE_AUTHORED_SURFACE, QUEUE_BOUNDARY,
     QUEUE_CAMERA_BOUNDARY, QUEUE_CLOSEST, QUEUE_COMMIT, QUEUE_CONNECTION, QUEUE_FIBRE,
     QUEUE_FINISH, QUEUE_FIRST_OUTPUT, QUEUE_LIT_RECEIVER, QUEUE_MEDIUM_RESOLVE,
@@ -13,7 +13,7 @@ use super::layout::{
     QUEUE_SAMPLED_SOURCE, QUEUE_SHADOW_SHADE, QUEUE_SURFACE, QUEUE_WALK, QUEUE_WALK_EXIT,
     QUEUE_WALK_EXIT_AUTHORED,
 };
-use crate::slang_forward::{AUTHORED_SURFACE_STAGE, BOUNDARY_CONTACT_STAGE, CLOSEST_STAGE, MEDIUM_INTEGRATION_STAGE, MEDIUM_LIGHT_SOURCES_STAGE, PHOTON_GATHER_STAGE, PHOTON_SURFACE_STAGE, SHADOW_SHADING_STAGE, SURFACE_STAGE};
+use crate::slang_forward::{AUTHORED_SURFACE_STAGE, BOUNDARY_CONTACT_STAGE, CLOSEST_STAGE, MEDIUM_CONNECTION_STAGE, MEDIUM_INTEGRATION_STAGE, MEDIUM_LIGHT_SOURCES_STAGE, PHOTON_GATHER_STAGE, PHOTON_SURFACE_STAGE, SHADOW_SHADING_STAGE, SURFACE_STAGE};
 
 /// The stage that writes first-hit outputs. A medium installs one of its
 /// variants (`MediumFirstOutputs`) in its place.
@@ -229,9 +229,9 @@ const MEDIUM_FIRST_OUTPUTS: &str = "first_hit_outputs<Programs,Programs,true>(Di
 
 /// Engines first, in setup order (stable within a warm priority); the
 /// thin authored surface caller owns the shared surface callable bank.
-pub(crate) const STAGES: [PathStage; 59] = [
+pub(crate) const STAGES: [PathStage; 60] = [
     stage(SURFACE_STAGE, "shade_opaque<Programs>(DispatchRaysIndex())", Queue(QUEUE_SURFACE)).flight(Both)
-        .film().lamp_hits().lit_as(MARKER_RESUME_LIT).warm(1).group(2),
+        .film().hair().lamp_hits().lit_as(MARKER_RESUME_LIT).warm(1).group(2),
     stage(AUTHORED_SURFACE_STAGE, "prepare_authored_surface<Programs>(DispatchRaysIndex())", Queue(QUEUE_AUTHORED_SURFACE))
         .material_table().direct().warm(2).group(2),
     stage(PHOTON_SURFACE_STAGE, "shade_photon_surface<Programs>(DispatchRaysIndex())", Queue(QUEUE_SURFACE))
@@ -270,7 +270,7 @@ pub(crate) const STAGES: [PathStage; 59] = [
         .lit_direction().warm(2).group(4),
     stage(MEDIUM_INTEGRATION_STAGE, "integrate_medium<Programs>(DispatchRaysIndex())", Queue(QUEUE_CLOSEST)).material_table().direct().requires_medium()
         .medium_calls().straight_medium().sensor(Sensor::Medium).warm(2),
-    stage(34, "medium_connection(DispatchRaysIndex())", Queue(QUEUE_CONNECTION)).material_table().direct().requires_medium().medium_calls()
+    stage(MEDIUM_CONNECTION_STAGE, "medium_connection(DispatchRaysIndex())", Queue(QUEUE_CONNECTION)).material_table().direct().requires_medium().medium_calls()
         .straight_medium().lit(),
     stage(MEDIUM_LIGHT_SOURCES_STAGE, "medium_light_sources<Programs>(DispatchRaysIndex())", Queue(QUEUE_MEDIUM_SOURCE)).flight(Both).material_table().direct()
         .requires_medium().medium_calls().warm(1),
@@ -310,6 +310,7 @@ pub(crate) const STAGES: [PathStage; 59] = [
     // Streaming wavefront aliases reuse camera admission and reset engines.
     PathStage { kind: Kind::Alias(MARKER_ADMIT_CAMERA), ..stage(MARKER_REFILL_CAMERA, "", Launch::StreamRefill) },
     PathStage { kind: Kind::Alias(6), ..stage(MARKER_RESET_ROUND, "", Reset) },
+    PathStage { kind: Kind::Alias(6), ..stage(MARKER_FINALIZE_PHOTONS, "", Reset) },
     // Medium coverage and triangle guides keep the material table; the opaque
     // variant does not. Common setup starts the table variants with the opaque stages.
     FIRST_OUTPUTS.variant(55, MEDIUM_FIRST_OUTPUTS).material_table().warm(1).group(0),
@@ -324,7 +325,7 @@ pub(crate) const ROUND: [u32; 47] = [
     // Both surface passes publish fresh connections to their own phase header.
     // Straight connections can test transmittance on the resolved, visible
     // contribution. Authored propagation owns a sequence of ray legs.
-    16, 39, 3, 47, 50, 51, 52, 53, 54, SHADOW_SHADING_STAGE, 34,
+    16, 39, 3, 47, 50, 51, 52, 53, 54, SHADOW_SHADING_STAGE, MEDIUM_CONNECTION_STAGE,
     36, 42, 9, 26, 43, 4, 15, 5,
 ];
 
@@ -372,14 +373,15 @@ impl PathStage {
 }
 
 /// Whether a path stage can ever execute non-empty work during a photon light pass.
-/// Photons never evaluate misses/environment, trace shadow connections, NEE
-/// sampled sources, hair, subsurface walks, implicit fields, participating
-/// media, lit-receiver phases, or catchers.
+/// Photons traverse participating media for transmittance attenuation via
+/// `MEDIUM_INTEGRATION_STAGE`, and never scatter in media or evaluate misses,
+/// environment, shadow connections, NEE sampled sources, hair, subsurface walks,
+/// implicit fields, lit-receiver phases, or catchers.
 const fn photon_pass_stage(mode: u32) -> bool {
     matches!(
         mode,
         6 | MARKER_ADMIT_CAMERA | MARKER_CAMERA_BOUNDARY
-            | CLOSEST_STAGE | 14 | BOUNDARY_CONTACT_STAGE | 10 | 11 | 44
+            | CLOSEST_STAGE | MEDIUM_INTEGRATION_STAGE | 14 | BOUNDARY_CONTACT_STAGE | 10 | 11 | 44
             | AUTHORED_SURFACE_STAGE | PHOTON_SURFACE_STAGE
             | 15 | 5
     )
@@ -443,7 +445,7 @@ mod tests {
                 Kind::Alias(program) => {
                     let program = PathStage::of(program);
                     assert_eq!(program.kind, Kind::Engine, "stage {}", stage.mode);
-                    if matches!(stage.mode, MARKER_REFILL_CAMERA | MARKER_RESET_ROUND) {
+                    if matches!(stage.mode, MARKER_FINALIZE_PHOTONS | MARKER_REFILL_CAMERA | MARKER_RESET_ROUND) {
                         continue;
                     }
                     assert!(stage.queue_word().is_some() && program.queue_word().is_some(), "stage {}", stage.mode);

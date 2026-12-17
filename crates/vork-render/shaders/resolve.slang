@@ -245,12 +245,21 @@ float3 studio_position(int2 p,float z) {
     let h=mul(float4(ndc,z,1.),frame.inverse_vp);
     return h.xyz/h.w;
 }
+// Preserve the native horizontal pixel footprint at the delivered row
+// count. Grid rounding must not change the authored camera's contact reach.
+float studio_pixel_width(int2 p,float z,float3 center) {
+    let width=length(studio_position(p+int2(1,0),z)-center);
+    if (frame.preview_film.x<=0.) return width;
+    let grid_aspect=frame.display.y/frame.display.z;
+    let film_aspect=frame.preview_film.x/frame.preview_film.y;
+    return width*(grid_aspect/film_aspect);
+}
 // Trace a continuous segment towards the camera-relative studio key. A finite
 // depth slab rejects unrelated foreground silhouettes and caps shadow length.
 float studio_observation(int2 p,float z,float3 normal) {
     if (z>=1.) return 1.;
     let center=studio_position(p,z);
-    let pixel_width=length(studio_position(p+int2(1,0),z)-center);
+    let pixel_width=studio_pixel_width(p,z,center);
     let reach=max(1e-8,pixel_width*frame.display.z*frame.clay_surface.z);
     let jitter=screen_ray_hash(uint2(p),0u,0u);
     let phase=float2(jitter&65535u,jitter>>16u)/65536.;
@@ -375,7 +384,7 @@ float studio_visibility(int2 p) {
     if (z>=1.) return 1.;
     let normal=receiver.normal;
     let center=studio_position(p,z);
-    let width=length(studio_position(p+int2(1,0),z)-center);
+    let width=studio_pixel_width(p,z,center);
     var sum=0.;
     var weights=0.;
     for (int y=-2;y<=2;y++) for (int x=-2;x<=2;x++) {

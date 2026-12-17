@@ -82,6 +82,11 @@ pub(crate) enum LightingKey {
 #[derive(Default)]
 pub(crate) struct ChangeTracker {
     pub(crate) placement_revision: u64,
+    /// An instance entered or left the scene (first) or private walk (second)
+    /// hierarchy since this slot's acceleration structures last consumed it. A
+    /// hidden instance is a placeholder point at the origin, so a refit across
+    /// the change keeps a tree built around that point; the next update builds.
+    pub(crate) presence_changed: [bool; 2],
     /// Publication generation of render-backed images under the submission lock.
     /// Image-dependent lighting consumes seed publications from this frame.
     pub(crate) image_revision: u64,
@@ -164,6 +169,17 @@ impl ChangeTracker {
 
     /// Canonical value history, independent of the frame slot's buffer identity.
     /// Validity matters: the first write of zero can replace a nonzero installed value.
+    pub(crate) fn append_buffer_ranges(&self, buffer: &wgpu::Buffer, ranges: &[std::ops::Range<usize>], inputs: &mut Vec<u8>) {
+        let history = self.history.get(&ChangeKey::Buffer(buffer.clone()));
+        for range in ranges {
+            // A gap in sparse upload history differs from a first write of zero.
+            let value = history.and_then(|h| h.bytes.get(range.clone()).filter(|_| {
+                h.valid.is_empty() || h.valid[range.clone()].iter().all(|v| *v)
+            }));
+            inputs.push(u8::from(value.is_some()));
+            if let Some(bytes) = value { inputs.extend_from_slice(bytes); }
+        }
+    }
     pub(crate) fn append_buffer_inputs(&self, buffer: &wgpu::Buffer, inputs: &mut Vec<u8>) {
         self.append_inputs(ChangeKey::Buffer(buffer.clone()), inputs);
     }
@@ -774,10 +790,10 @@ impl FrameSlot {
         let previous_worlds = &mut self.previous_worlds;
         let camera = &nodes[camera_index];
         let previous_camera = &previous_nodes[camera_index];
-        let (near, far, ortho_height) = camera_clip(camera, self.view.width as f32 / self.view.height as f32);
+        let aspect = s.render.preview_film.map_or(self.view.width as f32 / self.view.height as f32, |_| s.render.camera_aspect());
+        let (near, far, ortho_height) = camera_clip(camera, aspect);
         let eye = self.worlds[camera_index].transform_point3(Vec3::ZERO);
         let view = node_view(camera_index, &nodes, &self.worlds)?;
-        let aspect = self.view.width as f32 / self.view.height as f32;
         let physical = physical_camera(camera, aspect);
         let projection = camera_projection(camera, aspect);
         let nominal_view = view;
@@ -839,7 +855,7 @@ impl FrameSlot {
                 render.resolution,
                 ortho_height,
                 far,
-            );
+            ).with_preview_film(s.render.preview_film, nominal_projection, camera.camera.as_ref().is_some_and(|c| c.standard_camera));
             if calibration(camera,aspect).is_none() {self.camera_data.k=None;self.camera_data.dist=None;self.camera_data.depth_unit_m=1.;}
         }
         let lens_height=self.view.internal[1] as f32;
@@ -1007,6 +1023,7 @@ impl FrameSlot {
             clay_fill: render.settings.studio_clay.map_or([0.; 4], |r| [r.fill_direction[0], r.fill_direction[1], r.fill_direction[2], r.fill_weight]),
             clay_surface: render.settings.studio_clay.map_or([render.settings.clay_albedo, 0., 0., 0.], |r| [render.settings.clay_albedo, r.ambient, r.contact_radius, r.contact_strength]),
             photon_aperture: [0.; 4],
+            preview_film: s.render.preview_film.map_or([0.; 4], |[w,h]| [w as f32,h as f32,0.,0.]),
             field_geometry: {let mut fields=s.rays.as_ref().map_or([0;4],|r|r.implicit);fields[2]=u32::from(!s.implicit_fields.is_empty());fields[3]=s.full_coverage_masks;fields},
             eye: eye.extend(1.).to_array(),
             background,
@@ -1071,6 +1088,13 @@ impl FrameSlot {
         let singles = placements.map_or(s.dynamic_objects.as_slice(), |plan| plan.singles.as_slice());
         let mut host_rows = (!singles.is_empty())
             .then(|| std::sync::Arc::make_mut(&mut self.object_values).as_mut_slice());
+        let presence = self.rays.as_ref().map(crate::rt::FrameRays::presence);
+        let note_presence = |changes: &mut ChangeTracker, object: usize, previous: u32, flags: u32| {
+            if let Some(presence) = &presence {
+                let moved = presence.changed(object, previous, flags);
+                for (seen, moved) in changes.presence_changed.iter_mut().zip(moved) { *seen |= moved; }
+            }
+        };
         for (index, group) in groups.iter().enumerate() {
             let layout = placements.map(|plan| &plan.groups[index]);
             let singles = layout.map_or(group.objects.as_slice(), |layout| &layout.singles);
@@ -1125,7 +1149,14 @@ impl FrameSlot {
                             let input = &mut self.instance_poses.as_mut().unwrap().values[index];
                             input.worlds[pose] = worlds[root.frame()];
                             input.flags[pose + 1] = u32::from(hidden_scale);
-                            if current { input.flags[0] = flags; }
+                            if current {
+                                // A shared pose publishes its flags to every member object.
+                                let previous = input.flags[0];
+                                if (previous ^ flags) & 255 != 0 && presence.is_some() && let Some(plan) = placements {
+                                    for member in plan.pose_members(index) { note_presence(changes, member, previous, flags); }
+                                }
+                                input.flags[0] = flags;
+                            }
                             continue;
                         }
                         let mut world = root.world(worlds);
@@ -1147,6 +1178,14 @@ impl FrameSlot {
                             value.metadata[1] = flags;
                             if value.metadata[1]!=0 {value.metadata[1] |= s.objects[object].metadata[1]&vork_slang::registry::OBJECT_IMPLICIT;}
                             dirty_objects[object] |= value.metadata[1] != previous_flags;
+                            // The GPU instance bridge copies a compute parent's flags to its
+                            // live rows, which carry their own placement masks. Any ray-bit
+                            // change builds both hierarchies; an empty pool builds needlessly.
+                            if self.compute.as_ref().is_some_and(|compute| compute.parent_offset(object).is_some()) {
+                                if (previous_flags ^ value.metadata[1]) & 255 != 0 { changes.presence_changed = [true; 2]; }
+                            } else {
+                                note_presence(changes, object, previous_flags, value.metadata[1]);
+                            }
                         }
                     }
                 }
@@ -1504,8 +1543,7 @@ pub(super) fn node_view(
                 };
                 let origin = worlds[index].w_axis.truncate();
                 let direction = (target - origin).try_normalize().context("view target coincides with node origin")?;
-                let up = if direction.dot(Vec3::Y).abs() > constants::ORIENTATION_UP_PARALLEL {Vec3::Z} else {Vec3::Y};
-                frame = Mat4::look_to_rh(origin, view_axis(origin, direction), up).inverse();
+                frame = Mat4::from_translation(origin) * aim_frame(direction);
             }
             frame *= Mat4::from_quat(glam::Quat::from_array(node.transform.resolved_rotation()).normalize());
         }
@@ -1520,6 +1558,19 @@ pub(super) fn node_view(
         }
     }
     Ok(Mat4::look_to_rh(eye, direction, up))
+}
+
+/// World Y determines roll for every nonvertical ray. Scale the horizontal
+/// projection before normalizing so even a tiny azimuth remains recoverable.
+pub(super) fn aim_frame(direction: Vec3) -> Mat4 {
+    let horizontal = direction.x.abs().max(direction.z.abs());
+    let right = if horizontal == 0. {
+        direction.cross(Vec3::Z).normalize()
+    } else {
+        Vec3::new(-direction.z / horizontal, 0., direction.x / horizontal).normalize()
+    };
+    Mat4::from_cols(right.extend(0.), right.cross(direction).extend(0.),
+        (-direction).extend(0.), glam::Vec4::W)
 }
 
 /// Keep the established eye/target frame when the unit target retains its
@@ -1626,6 +1677,7 @@ pub(crate) fn capture_uniform(
         sample as usize,
         camera_sample_count,
     );
+    u.preview_film = [0.; 4];
     u.camera_program = crate::camera_program::selection(s, image.camera,node,aspect);
     u.camera_sample = camera_sample(render.resolution, effective_lens, sample as usize, camera_sample_count);
     let previous_projection = sampling::projection(

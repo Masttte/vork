@@ -452,32 +452,35 @@ impl NativeWriter {
         }
         let (keys, []) = keys.as_chunks::<32>() else { unreachable!("recipe alignment") };
         if import(data, keys) {
-            self.generation.lock().unwrap().absorbed_segments.insert(path.to_path_buf());
+            // A setup checkpoint may merge the imported cache without retaining
+            // its executable links. Keep keyed captures from other processes
+            // available for direct probes until ordinary cache eviction.
+            if keys.is_empty() {
+                self.generation.lock().unwrap().absorbed_segments.insert(path.to_path_buf());
+            }
             Some(data.len())
         } else {
             None
         }
     }
 
-    /// Scan segment headers newest-first without hashing full payloads or
-    /// touching mtimes. Keyed segments are returned as a recipe -> path index
+    /// Index segment headers newest-first without hashing full payloads or
+    /// touching mtimes. Keyed segments are returned with all their recipes
     /// for on-demand loading so stale segments from previous builds/scenes are
     /// never merged into the live driver cache; unkeyed segments (and a small
     /// unseeded budget when no prepared archive exists) are imported eagerly.
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     pub(crate) fn index_segments(
         &self,
-        prepared_keys: &HashSet<[u8; 32]>,
         prepared_empty: bool,
         mut import: impl FnMut(&[u8], &[[u8; 32]]) -> bool,
-    ) -> std::collections::HashMap<[u8; 32], PathBuf> {
+    ) -> Vec<(PathBuf, Vec<[u8; 32]>)> {
         const MAX_EAGER_UNKEYED_SEGMENTS: usize = 16;
         const MAX_EAGER_UNKEYED_BYTES: usize = 32 * 1024 * 1024;
         const MAX_EAGER_UNSEEDED_SEGMENTS: usize = 8;
         const MAX_EAGER_UNSEEDED_BYTES: usize = 24 * 1024 * 1024;
 
-        let mut deferred = std::collections::HashMap::new();
-        let mut eager_loaded = HashSet::new();
+        let mut deferred = Vec::new();
         let (mut unkeyed_count, mut unkeyed_bytes) = (0usize, 0usize);
         let (mut unseeded_count, mut unseeded_bytes) = (0usize, 0usize);
 
@@ -492,22 +495,16 @@ impl NativeWriter {
                 }
                 continue;
             }
-            if keys.iter().all(|key| prepared_keys.contains(key) || eager_loaded.contains(key)) {
-                continue;
-            }
+            // Neither the prepared ledger nor another capture proves a driver
+            // hit. Keep every matching source until Vulkan probes the recipe.
             if prepared_empty && unseeded_count < MAX_EAGER_UNSEEDED_SEGMENTS && unseeded_bytes < MAX_EAGER_UNSEEDED_BYTES {
                 if let Some(bytes) = self.load_segment(&path, &mut import) {
                     unseeded_count += 1;
                     unseeded_bytes += bytes;
-                    eager_loaded.extend(keys);
-                    continue;
                 }
+                continue;
             }
-            for key in keys {
-                if !prepared_keys.contains(&key) && !eager_loaded.contains(&key) {
-                    deferred.entry(key).or_insert_with(|| path.clone());
-                }
-            }
+            deferred.push((path, keys));
         }
         deferred
     }
@@ -529,7 +526,8 @@ impl NativeWriter {
         // A failed segment publication must leave all prior cache data available.
         let written = super::read_mapped(&path).is_some()
             || super::publish_entry(&path, &[&header, keys, data], false)?;
-        if written {
+        // Only unkeyed captures have no independent recipe lookup to preserve.
+        if written && recipes.is_empty() {
             self.generation.lock().unwrap().absorbed_segments.insert(path);
         }
         Ok(written)
@@ -704,6 +702,12 @@ impl Seed {
 }
 
 impl Store {
+    fn seed_directory_for_blob(&self, blob: &Path) -> Option<PathBuf> {
+        #[cfg(test)]
+        if self.local_only { return None; }
+        seed_directory_for_blob(blob)
+    }
+
     pub(crate) fn open_pipeline(
         &mut self,
         device: &wgpu::Device,
@@ -712,7 +716,7 @@ impl Store {
     ) -> Option<(PathBuf, Weak<NativeWriter>, Option<PipelineInput>)> {
         let driver = backend_key(device)?;
         let (blob, ledger) = self.seed_paths(device_identity(adapter), &driver, family);
-        let input = self.select_pipeline(&blob, &ledger, || seed_directory_for_blob(&blob), None);
+        let input = self.select_pipeline(&blob, &ledger, || self.seed_directory_for_blob(&blob), None);
         let writer = NativeWriter::new(blob.clone(), ledger);
         let opened = (blob, Arc::downgrade(&writer), input);
         self.native = Some(writer);
@@ -818,7 +822,7 @@ impl Store {
             &writer.ledger,
             || match input {
                 PipelineInput::Donor(_) => None,
-                PipelineInput::Local { .. } => seed_directory_for_blob(&writer.blob),
+                PipelineInput::Local { .. } => self.seed_directory_for_blob(&writer.blob),
             },
             Some(digest),
         )
@@ -1504,7 +1508,7 @@ mod tests {
 
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     #[test]
-    fn index_segments_defers_keyed_skips_prepared_and_loads_on_demand() -> io::Result<()> {
+    fn index_segments_keeps_local_fallbacks_for_seeded_caches() -> io::Result<()> {
         let dir = tempfile::tempdir()?;
         let store = Store::for_test(dir.path().to_owned());
         let (blob, ledger) = fixture_paths(&store, b"lazy segment driver");
@@ -1514,42 +1518,48 @@ mod tests {
         let stale_key = [0xCC; 32];
 
         assert!(writer.publish_segment(b"already-in-prepared", &[prepared_key])?);
-        assert!(writer.publish_segment(b"older-shared", &[shared_key])?);
+        assert!(writer.publish_segment(b"older-shared", &[shared_key, stale_key])?);
         let old_path = writer.list_segment_paths().into_iter()
-            .find(|p| peek_segment_keys(p).as_deref() == Some(&[shared_key]))
+            .find(|p| peek_segment_keys(p).as_deref() == Some(&[shared_key, stale_key]))
             .unwrap();
         let old_time = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
         fs::OpenOptions::new().write(true).open(&old_path)?
             .set_times(fs::FileTimes::new().set_modified(old_time))?;
         assert!(writer.publish_segment(b"newer-shared", &[shared_key])?);
-        assert!(writer.publish_segment(b"stale-scene", &[stale_key])?);
+
         assert!(writer.publish_segment(b"unkeyed-pipeline", &[])?);
 
         let reader = NativeWriter::new(blob, ledger);
-        let prepared_keys = HashSet::from([prepared_key]);
         let mut eager = Vec::new();
-        let deferred = reader.index_segments(&prepared_keys, false, |data, keys| {
+        let deferred = reader.index_segments(false, |data, keys| {
             eager.push((data.to_vec(), keys.to_vec()));
             true
         });
 
-        // Unkeyed segments import eagerly; keyed segments stay deferred; prepared-only segments are skipped.
+        // Unkeyed segments import eagerly; all keyed segments stay deferred.
         assert_eq!(eager, vec![(b"unkeyed-pipeline".to_vec(), vec![])]);
-        assert!(!deferred.contains_key(&prepared_key));
-        assert!(deferred.contains_key(&shared_key));
-        assert!(deferred.contains_key(&stale_key));
-        assert_ne!(deferred[&shared_key], old_path, "newest segment must win for a shared recipe");
-        // Indexing must not refresh mtimes of untouched older segments.
+        assert!(deferred.iter().any(|(_, keys)| keys == &[prepared_key]));
         assert_eq!(fs::metadata(&old_path)?.modified()?, old_time);
-
-        // On-demand load verifies and imports only the requested segment.
+        let matching = |key| deferred.iter().filter(move |(_, keys)| keys.contains(&key));
         let mut loaded = Vec::new();
-        let bytes = reader.load_segment(&deferred[&shared_key], |data, keys| {
-            loaded.push((data.to_vec(), keys.to_vec()));
-            true
-        });
-        assert_eq!(bytes, Some(b"newer-shared".len()));
-        assert_eq!(loaded, vec![(b"newer-shared".to_vec(), vec![shared_key])]);
+        for (path, _) in matching(shared_key) {
+            reader.load_segment(path, |data, _| { loaded.push(data.to_vec()); true });
+        }
+        assert_eq!(loaded, [b"newer-shared".to_vec(), b"older-shared".to_vec()]);
+        assert!(fs::metadata(&old_path)?.modified()? > old_time);
+
+        // Even if the most recent header survives payload corruption, the
+        // remaining capture must still be available after reopening.
+        let mut bytes = fs::read(&old_path)?;
+        *bytes.last_mut().unwrap() ^= 1;
+        fs::write(&old_path, bytes)?;
+        loaded.clear();
+        for (path, keys) in reader.index_segments(false, |_, _| true) {
+            if keys.contains(&shared_key) {
+                reader.load_segment(&path, |data, _| { loaded.push(data.to_vec()); true });
+            }
+        }
+        assert_eq!(loaded, [b"newer-shared".to_vec()]);
         Ok(())
     }
 
@@ -1594,7 +1604,7 @@ mod tests {
 
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     #[test]
-    fn publish_consolidated_removes_only_absorbed_segments_and_preserves_others() -> io::Result<()> {
+    fn consolidation_preserves_keyed_fallbacks() -> io::Result<()> {
         let dir = tempfile::tempdir()?;
         let store = Store::for_test(dir.path().to_owned());
         let (blob, ledger) = fixture_paths(&store, b"consolidated segment driver");
@@ -1605,6 +1615,7 @@ mod tests {
         let active = NativeWriter::new(blob.clone(), ledger.clone());
         active.read_segments(|bytes, _| bytes == b"imported-ok");
         assert!(active.publish_segment(b"self-published", &[[3; 32]])?);
+        assert!(active.publish_segment(b"unkeyed", &[])?);
 
         // Another writer publishes a new segment that `active` has not absorbed.
         let concurrent = NativeWriter::new(blob.clone(), ledger.clone());
@@ -1617,13 +1628,16 @@ mod tests {
 
         // A budget refusal must leave every absorbed segment intact on disk.
         crate::disk_cache::TEST_AVAILABLE_SPACE.with(|space| *space.borrow_mut() = Some(Box::new(|_| 0)));
-        let refused = active.publish_consolidated(b"consolidated-archive", &keys);
+        // With zero free space the budget is less than the existing store.
+        // Request at least that much regardless of the fixture's segment count.
+        let oversized = vec![0; active.list_segment_paths().iter()
+            .map(|p| fs::metadata(p).unwrap().len() as usize).sum()];
+        let refused = active.publish_consolidated(&oversized, &keys);
         crate::disk_cache::TEST_AVAILABLE_SPACE.with(|space| *space.borrow_mut() = None);
         assert!(!refused?);
         assert!(active.has_absorbed_segments());
 
-        // Succeeding consolidation writes the archive and ledger, removes the
-        // two absorbed segments, and leaves the rejected and concurrent ones.
+        // Only the unkeyed capture is superseded by consolidation.
         assert!(active.publish_consolidated(b"consolidated-archive", &keys)?);
         assert!(!active.has_absorbed_segments());
         let (saved_blob, saved_keys) = read_pair(&blob, &ledger).expect("consolidated pair");
@@ -1639,7 +1653,9 @@ mod tests {
         remaining.sort();
         assert_eq!(remaining, vec![
             (b"concurrent-unabsorbed".to_vec(), vec![[4; 32]]),
+            (b"imported-ok".to_vec(), vec![[1; 32]]),
             (b"imported-rejected".to_vec(), vec![[2; 32]]),
+            (b"self-published".to_vec(), vec![[3; 32]]),
         ]);
         Ok(())
     }
@@ -2408,17 +2424,15 @@ mod tests {
         // Current mode v2 segment.
         assert!(writer.publish_segment(b"current-mode-bytes", &[current_key]).unwrap());
 
-        let indexed = writer.index_segments(&HashSet::new(), false, |_, _| {
+        let indexed = writer.index_segments(false, |_, _| {
             panic!("keyed segments must not be eagerly imported when prepared is seeded")
         });
         assert_eq!(indexed.len(), 1);
-        assert!(indexed.contains_key(&current_key));
-        assert!(!indexed.contains_key(&legacy_key));
-        assert!(!indexed.contains_key(&opposite_key));
+        assert_eq!(indexed[0].1, vec![current_key]);
 
         assert!(writer.load_segment(&legacy_path, |_, _| true).is_none());
         assert!(writer.load_segment(&opposite_path, |_, _| true).is_none());
-        assert_eq!(writer.load_segment(&indexed[&current_key], |data, keys| {
+        assert_eq!(writer.load_segment(&indexed[0].0, |data, keys| {
             assert_eq!(data, b"current-mode-bytes");
             assert_eq!(keys, &[current_key]);
             true

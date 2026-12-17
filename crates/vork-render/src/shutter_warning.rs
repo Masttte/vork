@@ -223,7 +223,7 @@ impl InstalledScene {
                         values::sample_camera_inputs(state, &self.animation, &samples, request.numeric()?);
                     }
                     let nodes = values::SampledNodes::new(&self.nodes, &sampled);
-                    let Some(projection) = values::try_camera_projection(&nodes[camera], film.x / film.y)? else {
+                    let Some(projection) = values::try_camera_projection(&nodes[camera], self.render().camera_aspect())? else {
                         return Ok(None);
                     };
                     projections[index] = projection * values::node_view(camera, &nodes, &worlds)?;

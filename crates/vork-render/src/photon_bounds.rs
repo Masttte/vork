@@ -6,6 +6,26 @@
 //! computed) have been published to GPU memory, and before `Pass::Path`.
 use super::*;
 
+// Static admission and per-frame aperture reduction must select the same casters.
+pub(crate) struct CasterModes {
+    pub(crate) refractive: bool,
+    pub(crate) reflective: bool,
+}
+
+impl CasterModes {
+    pub(crate) fn new(render: &vork_scene::Render) -> Self {
+        let path = render.settings.integrator.path();
+        Self {
+            refractive: path.is_some_and(|p| p.quality.caustics.refractive && p.quality.bounces.transmission > 0),
+            reflective: path.is_some_and(|p| p.quality.caustics.reflective && p.quality.bounces.glossy > 0),
+        }
+    }
+
+    pub(crate) fn includes(&self, mat: &crate::materials::Material) -> bool {
+        (self.refractive && mat.caustic_caster) || (self.reflective && mat.reflective_caster)
+    }
+}
+
 const STATE_WORDS: u64 = 20;
 const EMPTY_BYTES: u64 = 12 * 4;
 const APERTURE_BYTE: u64 = 12 * 4;
@@ -417,9 +437,10 @@ impl Frame {
         let mut mask = vec![0u32; s.objects.len().div_ceil(32).max(1)];
         let mut emitter_mask = vec![0u32; mask.len()];
         let mut has_emitters = false;
+        let modes = CasterModes::new(s.render());
         for draw in &s.draws {
             let mat = &s.materials[draw.material];
-            if mat.caustic_caster || mat.reflective_caster {
+            if modes.includes(mat) {
                 for object in draw.instances.clone() {
                     let idx = object as usize;
                     mask[idx >> 5] |= 1u32 << (idx & 31);

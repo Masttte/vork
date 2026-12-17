@@ -6,7 +6,7 @@ import shutil
 import subprocess
 
 from example_inventory import parse_example_payload
-from runtime_platform import redundant_library_names
+from runtime_platform import FAT_FORMATS, MACH_MAGICS, redundant_library_names
 from package_native import native_executables, verify_native_executables
 
 DIST = Path(__file__).resolve().parents[1] / 'dist'
@@ -182,3 +182,43 @@ def copy_selected(source, destination, patterns):
                 shutil.copytree(f, target, symlinks=True, ignore=shutil.ignore_patterns('._*'))
             else:
                 shutil.copy2(f, target)
+
+
+def _native_compiler(path, platform):
+    with path.open('rb') as stream:
+        magic = stream.read(4)
+    native = {'linux-x64': magic == b'\x7fELF',
+              'windows-x64': magic.startswith(b'MZ'),
+              'darwin-arm64': magic in MACH_MAGICS or magic in FAT_FORMATS}
+    if not native[platform]:
+        raise ValueError(f'expected a native {platform} Slang compiler at {path}')
+
+
+def copy_slang(source, destination, platform):
+    """Select the compiler before staging. Build-host admission scripts stay on the host."""
+    name = 'bin/slangc.exe' if platform == 'windows-x64' else 'bin/slangc'
+    compiler = source / name
+    with compiler.open('rb') as stream:
+        wrapped = stream.read(2) == b'#!'
+    if wrapped:
+        compiler = compiler.with_name('slangc.real')
+        codegen = compiler.with_name('slang-codegen')
+        if not compiler.is_file() or not codegen.is_file() or compiler.read_bytes() != codegen.read_bytes():
+            raise ValueError(f'wrapped Slang compiler needs matching slangc.real and slang-codegen in {compiler.parent}')
+    _native_compiler(compiler, platform)
+    copy_selected(source, destination, [item for item in SLANG[platform] if item != name])
+    target = destination / name
+    target.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(compiler, target)
+
+
+def verify_slang(runtime, platform, *, env=None):
+    compiler = runtime / ('slang/bin/slangc.exe' if platform == 'windows-x64' else 'slang/bin/slangc')
+    if compiler.is_symlink():
+        raise ValueError(f'packaged Slang compiler must be a regular file: {compiler}')
+    _native_compiler(compiler, platform)
+    pinned = json.loads((DIST / 'slang.json').read_text())['version']
+    result = subprocess.run([str(compiler.resolve()), '-version'], cwd=runtime, env=env,
+                            capture_output=True, text=True, check=True)
+    if result.stderr.strip() != pinned:
+        raise ValueError(f'Slang {pinned} required, found {result.stderr.strip()!r} at {compiler}')

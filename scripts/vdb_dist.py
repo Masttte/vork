@@ -10,7 +10,7 @@ import tarfile
 
 PERMITTED_LICENCES = {
     'Apache-2.0', 'Apache-2.0 WITH LLVM-exception', 'BSD-2-Clause', 'BSD-3-Clause',
-    'BSL-1.0', 'MIT', 'Zlib', 'LGPL-2.1-or-later', 'LicenseRef-vork-Preview',
+    'BSL-1.0', 'MIT', 'Zlib', 'LGPL-2.1-or-later', 'LicenseRef-vork-Preview', 'MIT OR Apache-2.0',
     'Apple system terms', 'Microsoft terms',
 }
 

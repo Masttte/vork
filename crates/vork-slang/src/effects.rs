@@ -76,6 +76,15 @@ enum Value {
     Parts(Parts),
 }
 impl Value {
+    fn scalar_number(self) -> Option<f64> {
+        match self {
+            Self::Bool(b) => Some(f64::from(b)),
+            Self::Number(n) => Some(n),
+            Self::Integer(n) => Some(n as f64),
+            _ => None,
+        }
+    }
+
     fn parts(v: Vec<Value>) -> Self {
         Self::Parts(Parts::new(v))
     }
@@ -371,6 +380,7 @@ struct Evaluation<'a> {
     /// function for the quotient proof rather than once per quotient.
     places: RefCell<HashMap<*const naga::Function, std::rc::Rc<interval::Places>>>,
     front_facing: Option<bool>,
+    partition: Option<&'a interval::Partition>,
 }
 
 impl Evaluation<'_> {
@@ -418,6 +428,15 @@ fn expression(
     // example the dimension in a procedural). Keep its exact value for
     // the independent callback work proof.
     if state.work.is_some() {
+        if let E::Math { fun: fun @ (naga::MathFunction::Floor | naga::MathFunction::Fract), arg, .. } = function.expressions[handle]
+            && let Value::Number(x) = get(arg)
+            && normal_f32(x)
+        {
+            // Procedural octave counts often split a material word into whole
+            // and fractional parts. An integral f32 has exactly zero remainder.
+            if fun == naga::MathFunction::Floor { return Value::Number(x.floor()); }
+            if x == x.floor() { return Value::Number(0.); }
+        }
         if let E::Math { fun: naga::MathFunction::Clamp, arg, arg1: Some(lo), arg2: Some(hi), .. } = function.expressions[handle] {
             if let (Value::Integer(x),Value::Integer(a),Value::Integer(b)) = (get(arg),get(lo),get(hi)) {
                 if a <= b { return Value::Integer(x.clamp(a,b)); }
@@ -556,11 +575,7 @@ fn expression(
                     return if a==b {Value::Integer(a)}else{Value::IntegerRange(a,b)};
                 }
             }
-            let number = match get(*expr) {
-                Value::Number(n) => Some(n),
-                Value::Integer(n) => Some(n as f64),
-                _ => None,
-            };
+            let number = get(*expr).scalar_number();
             match (number, kind, *width) {
                 (Some(n), naga::ScalarKind::Float, 4) => Value::Number(f64::from(n as f32)),
                 (Some(n), naga::ScalarKind::Sint, 4)
@@ -836,11 +851,7 @@ fn spatial_operator(evaluation:&Evaluation<'_>,function:&naga::Function,args:&[V
             if *kind==naga::ScalarKind::Float && *width==4 {
                 if let Some(zero)=float_zero(get(*expr)) {return Some(zero);}
             }
-            let number = match get(*expr) {
-                Value::Number(n) => Some(n),
-                Value::Integer(n) => Some(n as f64),
-                _ => None,
-            };
+            let number = get(*expr).scalar_number();
             match (number, kind, *width) {
                 (Some(n), naga::ScalarKind::Float, 4) => Value::Number(f64::from(n as f32)),
                 (Some(n), naga::ScalarKind::Sint, 4)
@@ -1144,7 +1155,10 @@ fn block(
                     if state.expressions.get(h.index()).is_some_and(Option::is_some) {
                         state.set_expression(h.index(), None);
                     }
-                    let value = get(state, h);
+                    let mut value = get(state, h);
+                    if let Some(partition) = evaluation.partition {
+                        partition.observe(evaluation, function, h, &|arg| get(state, arg), &mut value);
+                    }
                     state.set_expression(h.index(), Some(value));
                 }
                 state.proof_emit = 0..0;
@@ -1250,8 +1264,11 @@ fn block(
                     };
                     values.push(value);
                 }
-                let (value, mut after) =
-                    evaluate_function(evaluation, &module.functions[*callee], &values, depth + 1,state.dependency,state.words.clone(),state.live.clone(),state.certified,state.numeric,state.image_reads.clone(),state.query_reads.clone(),state.work.clone(),state.output_slice,state.input_ranges.clone());
+                let evaluate = || evaluate_function(evaluation, &module.functions[*callee], &values, depth + 1,state.dependency,state.words.clone(),state.live.clone(),state.certified,state.numeric,state.image_reads.clone(),state.query_reads.clone(),state.work.clone(),state.output_slice,state.input_ranges.clone());
+                let (value, mut after) = match evaluation.partition {
+                    Some(partition) => partition.call(statement, depth, module.functions.len(), evaluate),
+                    None => evaluate(),
+                };
                 if state.certified {
                     state.proof_failures.lock().unwrap().extend(after.proof_failures.lock().unwrap().iter().cloned());
                 }
@@ -1658,7 +1675,7 @@ fn evaluate_mode(
     output_slice: bool,
     input_ranges: Option<std::sync::Arc<BTreeMap<usize, MediumInputRange>>>,
 ) -> (Value, State) {
-    let evaluation = Evaluation { module, types: RefCell::default(), places: RefCell::default(), front_facing: None };
+    let evaluation = Evaluation { module, types: RefCell::default(), places: RefCell::default(), front_facing: None, partition: None };
     evaluate_function(
         &evaluation, function, args, depth, dependency, words, live, certified, numeric,
         image_reads, query_reads, work, output_slice, input_ranges,
@@ -1670,7 +1687,7 @@ fn evaluate_front_facing(
     words: Option<std::sync::Arc<[Option<u32>]>>,
     front_facing: bool,
 ) -> (Value, State) {
-    let evaluation = Evaluation { module, types: RefCell::default(), places: RefCell::default(), front_facing: Some(front_facing) };
+    let evaluation = Evaluation { module, types: RefCell::default(), places: RefCell::default(), front_facing: Some(front_facing), partition: None };
     evaluate_function(
         &evaluation, function, &[], 0, false, words, None, false, false,
         None, None, None, false, None,
@@ -1705,7 +1722,7 @@ fn evaluate_function(
     }
     if let Some(reads)=&image_reads {
         let name=function.name.as_deref().unwrap_or("");
-        if matches!(name,SAMPLE_IMAGE|"vork_compositor_coverage"|"vork_compositor_load"|"vork_compositor_size"|"vork_compositor_context"|MATERIAL_WORD) {
+        if matches!(name,SAMPLE_IMAGE|"vork_compositor_coverage"|"vork_compositor_load"|"vork_compositor_size"|"vork_compositor_context"|MATERIAL_WORD|"vork_displacement_attribute_probe") {
             let mut reads=reads.lock().unwrap();
             if let ResourceProbe::WordInfluence(word) = reads.probe {
                 let value = if name == MATERIAL_WORD {
@@ -2198,7 +2215,61 @@ fn result_word_reads(module: &naga::Module, function: &naga::Function, args: &[V
     Some(offsets)
 }
 
-pub(super) fn displacement_reads(wgsl: &str, count: usize) -> Result<Vec<bool>> {
+#[test]
+fn displacement_reads_both_sides_of_attribute_branch() -> Result<()> {
+    let (_, reads) = displacement_reads(r#"
+        @compute @workgroup_size(1) fn vork_entry() {
+            if (vork_attribute(vork_material_word(0u)&255u,0u).x > 1.) {
+                _ = vork_attribute(vork_material_word(5u)&255u,0u);
+            } else {
+                _ = vork_attribute(vork_material_word(10u)&255u,0u);
+            }
+        }
+    "#, [false; 4])?;
+    assert_eq!(reads, [true, true, true, false]);
+    Ok(())
+}
+
+#[test]
+fn displacement_reads_inside_runtime_loop() -> Result<()> {
+    let (_, reads) = displacement_reads(r#"
+        @group(0) @binding(0) var<uniform> steps:u32;
+        @compute @workgroup_size(1) fn vork_entry() {
+            for (var i=0u; i<min(steps,4u); i++) {
+                _ = vork_attribute(vork_material_word(5u)&255u,0u);
+            }
+        }
+    "#, [false; 2])?;
+    assert!(reads[1]);
+    Ok(())
+}
+
+#[test]
+fn displacement_handles_preserve_full_resource_indices() -> Result<()> {
+    let (_, reads) = displacement_reads(r#"
+        @compute @workgroup_size(1) fn vork_entry() {
+            _ = vork_attribute(vork_material_word(1280u)&255u,0u);
+        }
+    "#, [false; 257])?;
+    assert!(reads[256] && !reads[0]);
+    Ok(())
+}
+
+#[test]
+fn displacement_dynamic_attribute_does_not_claim_surface_images() -> Result<()> {
+    let (_, reads) = displacement_reads(r#"
+        @group(0) @binding(0) var<uniform> address:u32;
+        @compute @workgroup_size(1) fn vork_entry() {
+            _ = vork_attribute(vork_material_word(address)&255u,0u);
+        }
+    "#, [false, true, false])?;
+    assert_eq!(reads, [true, false, true]);
+    Ok(())
+}
+
+// Record known resource slots but keep their values unknown. A concrete
+// sample could prune a conditional read needed by another placement.
+pub(super) fn displacement_reads(wgsl: &str, images: impl IntoIterator<Item = bool>) -> Result<(Vec<bool>, Vec<bool>)> {
     let wgsl = wgsl.replace("vork_attribute", "vork_displacement_attribute_probe");
     let source = super::coordinates::validation_stubs().to_owned()
         + &format!(
@@ -2211,10 +2282,17 @@ pub(super) fn displacement_reads(wgsl: &str, count: usize) -> Result<Vec<bool>> 
         .iter()
         .find(|e| e.name == "vork_entry")
         .context("displacement probe entry missing")?;
-    let (_, state) = evaluate(&module, &entry.function, &[], 0, false, None, None, false);
-    Ok((0..count)
-        .map(|i| state.effects.contains_key(&i) || state.effects.contains_key(&usize::MAX))
-        .collect())
+    // Preserve seam and image admission. Sharing a pose needs the union of
+    // possible attribute reads, even on branches the concrete probe skips.
+    let effects = evaluate(&module, &entry.function, &[], 0, false, None, None, false).1.effects;
+    let words = resource_reads(&module, &entry.function, &[], ResourceProbe::WordAddresses);
+    Ok(images.into_iter().enumerate().map(|(i, image)| {
+        let observed = effects.contains_key(&i) || effects.contains_key(&usize::MAX);
+        // Observe five-word handles before the shader masks the packed slot.
+        let possible = !image && words.as_ref().is_none_or(|words|
+            words.binary_search_by_key(&i, |word| (*word / 5) as usize).is_ok());
+        (observed, possible)
+    }).unzip())
 }
 
 pub(super) fn calls_trace_in(module: &naga::Module, entry: &str) -> Result<bool> {
@@ -2629,6 +2707,7 @@ impl EffectProbe {
             anisotropy: active(7) || active(9),
             zero_surface_transmission_depth: !active(registry::EFFECT_SURFACE_TRANSMISSION_DEPTH as usize),
             zero_surface_base_weight: !active(registry::EFFECT_SURFACE_BASE_WEIGHT as usize),
+            zero_surface_specular_weight: !active(registry::EFFECT_SURFACE_SPECULAR_WEIGHT as usize),
             zero_surface_metal: !active(registry::EFFECT_SURFACE_METAL as usize),
             coat_anisotropy: active(registry::EFFECT_SURFACE_COAT_ANISOTROPY as usize) || active(registry::EFFECT_LIT_COAT_ANISOTROPY as usize),
             film: active(8) || active(10),
@@ -2695,7 +2774,7 @@ mod tests {
     #[test]
     #[ignore = "requires pinned Slang"]
     fn coverage_bound_tracks_the_sampled_binding_and_dynamic_words() -> Result<()> {
-        let abi = Abi { context: Abi::spec_context(), closure: openpbr_fields(), aov_count: 0 };
+        let abi = Abi::openpbr(0);
         let padding = (0..16).map(|i| format!("float4 pad{i};")).collect::<Vec<_>>().join(" ");
         let source = "import std.texture;
             struct Inputs { PADDING Image mask; Image paint; float gain; };
@@ -2728,7 +2807,7 @@ mod tests {
     #[test]
     #[ignore = "requires pinned Slang"]
     fn clay_blend_coverage_tracks_weight_image() -> Result<()> {
-        let abi = Abi { context: Abi::spec_context(), closure: openpbr_fields(), aov_count: 0 };
+        let abi = Abi::openpbr(0);
         let source = "import std.texture;
             struct Inputs { Image mask; Image paint; };
             Blend surface(ShadingContext ctx, Inputs i) {
@@ -2742,6 +2821,25 @@ mod tests {
         let probe = program.effect_probe()?;
         for field in &program.inputs.fields {
             assert_eq!(probe.coverage_reads_word(field.offset as u32), field.name == "mask", "{}", field.name);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn boolean_effect_weights_preserve_known_values() -> Result<()> {
+        let module = naga::front::wgsl::parse_str(
+            "fn weight(enabled: bool) -> f32 { return f32(enabled); }",
+        )?;
+        let (_, weight) = module.functions.iter().next().unwrap();
+        for dependency in [false, true] {
+            for (input, expected) in [
+                (Value::Bool(false), Value::Number(0.)),
+                (Value::Bool(true), Value::Number(1.)),
+                (Value::Unknown, Value::Unknown),
+            ] {
+                let (actual, _) = evaluate(&module, weight, &[input], 0, dependency, None, None, false);
+                assert_eq!(actual, expected, "dependency={dependency}");
+            }
         }
         Ok(())
     }
@@ -2770,7 +2868,7 @@ mod tests {
     #[test]
     #[ignore = "requires pinned Slang"]
     fn vector_lanes_bound_film() -> Result<()> {
-        let abi = Abi { aov_count: 0, context: Abi::spec_context(), closure: openpbr_fields() };
+        let abi = Abi::openpbr(0);
         let source = "struct Inputs { uint lane=2u; float weight=1.; };
             Closure surface(ShadingContext ctx, Inputs i) {
                 Closure c={}; c.geometry_normal=ctx.NORMAL; c.geometry_opacity=1.;
@@ -2837,7 +2935,7 @@ mod tests {
     #[test]
     #[ignore = "requires pinned Slang"]
     fn path_cache_requires_every_live_output() -> Result<()> {
-        let abi = Abi { aov_count: 0, context: Abi::spec_context(), closure: openpbr_fields() };
+        let abi = Abi::openpbr(0);
         for (body, constant) in [
             ("c.base_weight=0.;c.base_color=float3(ctx.POSITION.x>0. ? .2 : .8);", true),
             ("c.base_color=float3(ctx.POSITION.x>0. ? .2 : .8);", false),
@@ -2875,7 +2973,7 @@ mod tests {
     #[test]
     #[ignore = "requires pinned Slang"]
     fn path_cache_arithmetic_underflow() -> Result<()> {
-        let abi = Abi { aov_count: 0, context: Abi::spec_context(), closure: openpbr_fields() };
+        let abi = Abi::openpbr(0);
         let source = "struct Inputs {float a; float b; float c;}; Closure surface(ShadingContext ctx, Inputs i) {
             Closure c={}; c.coat_weight=1.-2.*((i.a*i.b)*i.c);
             c.coat_color=float3(ctx.POSITION.x>0. ? .2 : .8); return c;}";
@@ -2906,7 +3004,7 @@ mod tests {
     #[test]
     #[ignore = "requires pinned Slang"]
     fn path_cache_exact_negation() -> Result<()> {
-        let abi = Abi { aov_count: 0, context: Abi::spec_context(), closure: openpbr_fields() };
+        let abi = Abi::openpbr(0);
         let source = "struct Inputs {float x;}; Closure surface(ShadingContext ctx, Inputs i) {
             Closure c={}; c.specular_roughness=-i.x; return c;}";
         let program = Compiler::discover().compile_surface(&abi, source, Path::new("neg.slang"), "neg")?;
@@ -2942,7 +3040,7 @@ mod tests {
     #[test]
     #[ignore = "requires pinned Slang"]
     fn surface_metal_proof_requires_a_constant_zero_closure() -> Result<()> {
-        let abi = Abi { aov_count: 0, context: Abi::spec_context(), closure: openpbr_fields() };
+        let abi = Abi::openpbr(0);
         for (ty, body, expected) in [
             ("Closure", "c.base_metalness=0.;return c;", true),
             ("Closure", "c.base_metalness=1.;return c;", false),
@@ -2959,7 +3057,7 @@ mod tests {
     #[test]
     #[ignore = "requires pinned Slang"]
     fn spatial_subsurface_proof_preserves_thin_lighting_and_unknown_interiors() -> Result<()> {
-        let abi = Abi { aov_count: 0, context: Abi::spec_context(), closure: openpbr_fields() };
+        let abi = Abi::openpbr(0);
         for (body, expected) in [
             ("c.geometry_thin_walled=true; return c;", false),
             ("c.geometry_thin_walled=false; return c;", true),
@@ -2986,7 +3084,7 @@ mod tests {
     #[test]
     #[ignore = "requires pinned Slang"]
     fn surface_depth_proof_keeps_varying_absorption() -> Result<()> {
-        let abi = Abi { aov_count: 0, context: Abi::spec_context(), closure: openpbr_fields() };
+        let abi = Abi::openpbr(0);
         for (assignment, zero) in [
             ("", true),
             ("c.transmission_depth=2.;", false),
@@ -3011,7 +3109,7 @@ mod tests {
     #[cfg(vork_private_tests)] // Uses the private compute-query fixture.
     #[ignore = "requires pinned Slang"]
     fn query_dependent_physical_hair_is_retained() -> Result<()> {
-        let abi = Abi { aov_count: 0, context: Abi::spec_context(), closure: openpbr_fields() };
+        let abi = Abi::openpbr(0);
         let fixture:serde_json::Value=serde_json::from_str(include_str!("../../vork-render/tests/fixtures/compute-trace.json"))?;
         let source=fixture["programs"]["bake"]["source"].as_str().unwrap();
         let body=source.split_once("bool good=true;").unwrap().1.split_once("#endif").unwrap().0;
@@ -3026,7 +3124,7 @@ mod tests {
     #[test]
     #[ignore = "requires pinned Slang"]
     fn physical_hair_follows_material_words() -> Result<()> {
-        let abi = Abi { aov_count: 0, context: Abi::spec_context(), closure: openpbr_fields() };
+        let abi = Abi::openpbr(0);
         let compiler = Compiler::discover();
         // (source, whether it declares the `model` enum, expected per case)
         for (source, model, expected) in [
@@ -3049,7 +3147,7 @@ mod tests {
     #[test]
     #[ignore = "requires pinned Slang"]
     fn compiled_programs_report_camera_dependencies() -> Result<()> {
-        let abi = Abi { aov_count: 0, context: Abi::spec_context(), closure: openpbr_fields() };
+        let abi = Abi::openpbr(0);
         for (value, camera, time) in [
             ("float3(.5)", false, false),
             ("world_to_camera(ctx.POSITION)", true, false),
@@ -3072,14 +3170,14 @@ mod tests {
 
     #[test]
     fn program_time_in_any_shader_lobe_remains_live() -> Result<()> {
-        let abi = Abi { aov_count: 0, context: vec![Field::new("time", Type::Float, None)], closure: vec![] };
+        let abi = Abi::new(0, vec![Field::new("time", Type::Float, None)], vec![]);
         let wgsl = "fn surface(a:array<vec4<f32>,1>,base:u32,lobe:u32,u:f32,r:ptr<function,array<vec4<f32>,1>>) { if lobe==0u { (*r)[0]=vec4<f32>(1.); } else { (*r)[0]=vec4<f32>(a[0].x); } }";
         assert!(program_dependencies(wgsl, "surface", &abi)?.time);
         Ok(())
     }
     #[test]
     fn helper_writes_under_a_clock_branch_depend_on_time() -> Result<()> {
-        let abi = Abi { aov_count: 0, context: vec![Field::new("time", Type::Float, None)], closure: vec![] };
+        let abi = Abi::new(0, vec![Field::new("time", Type::Float, None)], vec![]);
         let wgsl = "fn fade(r:ptr<function,array<vec4<f32>,1>>) { (*r)[0]=vec4<f32>(0.); } \
             fn surface(a:array<vec4<f32>,1>,base:u32,r:ptr<function,array<vec4<f32>,1>>) { (*r)[0]=vec4<f32>(1.); if a[0].x>1. { fade(r); } }";
         assert!(program_dependencies(wgsl, "surface", &abi)?.time);
@@ -3088,7 +3186,7 @@ mod tests {
 
     #[test]
     fn program_runtime_dependencies_follow_compiled_helpers_and_bitcasts() -> Result<()> {
-        let abi = Abi { aov_count: 0, context: vec![Field::new("time", Type::Float, None)], closure: vec![] };
+        let abi = Abi::new(0, vec![Field::new("time", Type::Float, None)], vec![]);
         for (value, time, camera, transforms, attributes, images) in [
             ("vec4<f32>(1.)", false, false, false, false, false),
             ("vec4<f32>(f32(bitcast<u32>(a[0].x) & 255u))", true, false, false, false, false),
@@ -3115,7 +3213,7 @@ mod tests {
 
     #[test]
     fn hit_reconstruction_dependency_distinguishes_direct_bank_from_geometry_fields() -> Result<()> {
-        let abi = Abi { aov_count: 0, context: Abi::spec_context(), closure: openpbr_fields() };
+        let abi = Abi::openpbr(0);
         for (expr, expected) in [
             ("float3(0.5)", false),
             ("ctx.POSITION", false),
@@ -3168,7 +3266,7 @@ mod tests {
 
     #[test]
     fn dynamic_array_stores_and_inout_preserve_index_dependencies() -> Result<()> {
-        let abi = Abi { aov_count: 0, context: Abi::spec_context(), closure: openpbr_fields() };
+        let abi = Abi::openpbr(0);
         let helpers = "
             struct Holder { float slots[2]; float keep; };
             void set_one(inout float x) { x = 1.0; }
@@ -3226,7 +3324,7 @@ mod tests {
 
     #[test]
     fn pointer_index_dependencies_survive_wgsl_stores_calls_and_spatial_checks() -> Result<()> {
-        let abi = Abi { aov_count: 0, context: vec![Field::new("time", Type::Float, None)], closure: vec![] };
+        let abi = Abi::new(0, vec![Field::new("time", Type::Float, None)], vec![]);
         // Direct dynamic store with constant RHS and fixed-index read.
         let store_wgsl = "
             fn surface(a:array<vec4<f32>,1>, base:u32, r:ptr<function,array<vec4<f32>,1>>) {
@@ -3400,10 +3498,7 @@ mod tests {
     #[test]
     #[ignore = "requires pinned Slang"]
     fn lit_stages_report_whether_their_closure_reflects() -> Result<()> {
-        let abi = Abi { aov_count: 0,
-            context: Abi::spec_context(),
-            closure: openpbr_fields(),
-        };
+        let abi = Abi::openpbr(0);
         for (lit, expected) in [
             ("", (false, false)),
             (
@@ -3445,10 +3540,7 @@ mod tests {
     #[test]
     #[ignore = "requires pinned Slang"]
     fn shader_programs_report_lobes_and_any_lobe_effect() -> Result<()> {
-        let abi = Abi { aov_count: 0,
-            context: Abi::spec_context(),
-            closure: openpbr_fields(),
-        };
+        let abi = Abi::openpbr(0);
         for (body, expected) in [
             ("return c;", (false, false, false, false)),
             (
@@ -3503,10 +3595,7 @@ mod tests {
     #[test]
     #[ignore = "requires pinned Slang"]
     fn closure_effects_follow_outputs_instead_of_input_names() -> Result<()> {
-        let abi = Abi { aov_count: 0,
-            context: Abi::spec_context(),
-            closure: openpbr_fields(),
-        };
+        let abi = Abi::openpbr(0);
         for (body, expected) in [
             ("c.base_color=inputs.color;", (false, false, false)),
             ("c.geometry_opacity=0.5;", (false, true, false)),
@@ -3571,7 +3660,7 @@ mod tests {
     #[test]
     #[ignore = "requires pinned Slang"]
     fn procedural_emission_guides_preserve_bound_intensity() -> Result<()> {
-        let abi = Abi { aov_count: 0, context: Abi::spec_context(), closure: openpbr_fields() };
+        let abi = Abi::openpbr(0);
         let compiler = Compiler::discover();
         for (expression, scale) in [
             ("1500.*lerp(.45,1.,abs(dot(normalize(ctx.NORMAL),normalize(ctx.incoming))))", 1500.),
@@ -3589,7 +3678,7 @@ mod tests {
     #[test]
     #[ignore = "requires pinned Slang"]
     fn constant_source_rgb_requires_unit_coverage_and_unlayered_radiance() -> Result<()> {
-        let abi = Abi { aov_count: 0, context: Abi::spec_context(), closure: openpbr_fields() };
+        let abi = Abi::openpbr(0);
         let compiler = Compiler::discover();
         for (body, expected) in [
             ("", Some([0.5, 1., 2.])),
@@ -3685,7 +3774,7 @@ mod tests {
     #[test]
     #[ignore = "requires pinned Slang"]
     fn stable_inputs_prove_constant_coverage_absent() -> Result<()> {
-        let abi = Abi { aov_count: 0, context: Abi::spec_context(), closure: openpbr_fields() };
+        let abi = Abi::openpbr(0);
         let compiler = Compiler::discover();
         let origin = Path::new("bound.slang");
         let check = |source: &str, cases: &[(serde_json::Value, &[&str], (bool, bool))]| -> Result<()> {
@@ -3741,7 +3830,7 @@ mod tests {
     #[test]
     #[ignore = "requires pinned Slang"]
     fn bound_probe_counterexamples() -> Result<()> {
-        let abi = Abi { aov_count: 0, context: Abi::spec_context(), closure: openpbr_fields() };
+        let abi = Abi::openpbr(0);
         let compiler = Compiler::discover();
         let wide: &str = &(0..40).map(|n| format!("float x{n}=1.;")).collect::<String>();
         // (inputs, transmission_weight, geometry_opacity, values, expected (transmission, opacity))
@@ -3810,7 +3899,7 @@ mod tests {
     #[test]
     #[ignore = "requires pinned Slang"]
     fn coverage_varies_only_with_live_sources() -> Result<()> {
-        let abi = Abi { aov_count: 0, context: Abi::spec_context(), closure: openpbr_fields() };
+        let abi = Abi::openpbr(0);
         let compiler = Compiler::discover();
         let helper = "void fade(inout Closure c, float o) { c.geometry_opacity = o; }";
         // (opacity statement, texels live, expected)
@@ -3837,7 +3926,7 @@ mod tests {
     #[test]
     #[ignore = "requires pinned Slang"]
     fn final_scattering_proofs_preserve_surface_lit_and_blend_semantics() -> Result<()> {
-        let abi=Abi {aov_count:0,context:Abi::spec_context(),closure:openpbr_fields()};
+        let abi=Abi::openpbr(0);
         for (result,body,lit,expected) in [
             ("Closure","return unlit(float3(1.));","",false),
             ("Closure","Closure c={};return c;","",true),
@@ -3873,7 +3962,7 @@ mod tests {
     #[test]
     #[ignore = "requires pinned Slang"]
     fn coat_anisotropy_and_weighted_ior_proofs_are_independent() -> Result<()> {
-        let abi = Abi { aov_count: 0, context: Abi::spec_context(), closure: openpbr_fields() };
+        let abi = Abi::openpbr(0);
         for coat in [false, true] {
             for weighted in [false, true] {
                 for stage in ["surface", "blend", "lit"] {
@@ -3895,7 +3984,7 @@ mod tests {
     #[test]
     #[ignore = "requires pinned Slang"]
     fn unit_weight_effects_cover_surface_lobes_and_lit_returns() -> Result<()> {
-        let abi = Abi { aov_count: 0, context: Abi::spec_context(), closure: openpbr_fields() };
+        let abi = Abi::openpbr(0);
         for (result, body, lit, expected) in [
             ("Closure", "return c;", "", false),
             ("Closure", "c.specular_weight=.25;return c;", "", true),
@@ -3925,7 +4014,7 @@ mod tests {
     #[test]
     #[ignore = "requires pinned Slang"]
     fn layer_effects_cover_surface_lobes_and_lit_returns() -> Result<()> {
-        let abi = Abi { aov_count: 0, context: Abi::spec_context(), closure: openpbr_fields() };
+        let abi = Abi::openpbr(0);
         for (result, body, lit, expected) in [
             ("Closure", "return c;", "", (false,false,false)),
             ("Closure", "c.coat_weight=inputs.factor;return c;", "", (true,false,false)),
@@ -3949,7 +4038,7 @@ mod tests {
     #[test]
     #[ignore = "requires pinned Slang"]
     fn response_effects_cover_closures_shader_lobes_and_lit() -> Result<()> {
-        let abi = Abi { aov_count: 0, context: Abi::spec_context(), closure: openpbr_fields() };
+        let abi = Abi::openpbr(0);
         for (result, body, lit, expected) in [
             ("Closure", "return c;", "", (false,false,false)),
             ("Closure", "c.coat_roughness_anisotropy=inputs.factor;return c;", "", (false,false,false)),
@@ -4452,7 +4541,7 @@ mod volume_tests {
     use super::*;
     #[test]
     fn production_volume_helper_reaches_stage_discovery() -> Result<()> {
-        let abi=Abi {aov_count:0,context:Abi::spec_context(),closure:openpbr_fields()};
+        let abi=Abi::openpbr(0);
         let source="import blender.volume; struct Inputs {}; MediumCoefficients medium(MediumContext c,Inputs i){MediumPoint p={};return principled_volume(p);}";
         let (stages,_)=Compiler::discover().stages(&abi,source,Path::new("production-volume.slang"))?;
         assert!(stages.contains("medium"));
@@ -4461,7 +4550,7 @@ mod volume_tests {
 
     #[test]
     fn solid_refractive_boundary_proof_ignores_varying_absorption_color() -> Result<()> {
-        let abi = Abi { aov_count: 0, context: Abi::spec_context(), closure: openpbr_fields() };
+        let abi = Abi::openpbr(0);
         let compiler = Compiler::discover();
         let compile = |name: &str, body: &str| -> Result<Option<BoundaryFacts>> {
             let source = format!(
@@ -4524,7 +4613,7 @@ mod volume_tests {
 
     #[test]
     fn surface_grid_effects_skip_sparse_pnanovdb_walk() -> Result<()> {
-        let abi = Abi { aov_count: 0, context: Abi::spec_context(), closure: openpbr_fields() };
+        let abi = Abi::openpbr(0);
         let compiler = Compiler::discover();
         let source = "import vork; import std.grid; struct Inputs { VectorGrid field; }; Closure surface(ShadingContext c, Inputs i) { return unlit(sample_grid(i.field, float3(0))); }";
         let program = compiler.compile_surface(&abi, source, Path::new("grid-surface.slang"), "gridsurf")?;
@@ -4717,7 +4806,7 @@ mod volume_tests {
 
     #[test]
     fn std_color_mix_grouped_modes_stay_rgb_and_preserve_effects() -> Result<()> {
-        let abi = Abi { aov_count: 0, context: Abi::spec_context(), closure: openpbr_fields() };
+        let abi = Abi::openpbr(0);
         let compiler = Compiler::discover();
         for mode in ["Hue", "Saturation", "Color", "Value", "Overlay", "Mix"] {
             let source = format!(

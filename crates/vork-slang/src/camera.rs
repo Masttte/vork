@@ -253,7 +253,7 @@ mod tests {
         // controls certificate availability under the new diagnostic name.
         let (row, col) = CalibrationLane::Enabled.position();
         assert_eq!(CAMERA_CALIBRATION_FIELDS[row][col], "calibration enabled");
-        let abi = Abi { aov_count: 0, context: Abi::spec_context(), closure: openpbr_fields() };
+        let abi = Abi::openpbr(0);
         let compiler = Compiler::discover();
         for (index, (assignment, affects_sizing)) in [
             ("c.screen.x = time;", true),
@@ -294,7 +294,7 @@ mod tests {
     #[test]
     #[ignore = "requires pinned Slang"]
     fn camera_stage_effects() -> Result<()> {
-        let abi=Abi {aov_count:0, context:Abi::spec_context(), closure:openpbr_fields()};
+        let abi=Abi::openpbr(0);
         let compiler=Compiler::discover();
         let cases=[
             ("CameraRay camera(CameraContext c,Inputs i) {CameraRay r;r.origin=c.origin+c.time;r.direction=c.forward;return r;}",false),
@@ -329,7 +329,7 @@ mod transport_tests {
     #[test]
     #[ignore = "requires pinned Slang"]
     fn surface_spectral_effects_follow_outputs_and_bound_inputs() -> Result<()> {
-        let abi=Abi {aov_count:0,context:Abi::spec_context(),closure:openpbr_fields()};
+        let abi=Abi::openpbr(0);
         for (body,expected) in [
             ("c.base_color=float3(.5);",false),
             ("float unused=ctx.wavelength;c.base_color=float3(.5);",false),
@@ -356,7 +356,7 @@ mod wavelength_tests {
     #[test]
     #[ignore = "requires pinned Slang"]
     fn medium_and_emitter_wavelength_dependencies() -> Result<()> {
-        let abi=Abi {aov_count:0,context:Abi::spec_context(),closure:openpbr_fields()};
+        let abi=Abi::openpbr(0);
         for (expression,expected) in [("c.time",false),("c.wavelength",true)] {
             let source=format!("struct Inputs {{}}; MediumCoefficients medium(MediumContext c,Inputs i) {{MediumCoefficients m;m.scattering=float3({expression});return m;}}");
             let p=Compiler::discover().compile_medium(&abi,&source,Path::new("medium-spectrum.slang"),"mediumspectrum")?;
@@ -378,7 +378,7 @@ mod calibration_tests {
     #[test]
     #[ignore = "requires pinned Slang"]
     fn std_camera_calibration_owns_optics() -> Result<()> {
-        let abi=Abi {aov_count:0,context:Abi::spec_context(),closure:openpbr_fields()};
+        let abi=Abi::openpbr(0);
         let p=Compiler::discover().compile_camera(&abi,include_str!("../../../libraries/std/camera.slang"),Path::new("std/camera.slang"),"stdcamera")?;
         let words=p.inputs.pack(&BTreeMap::new(),|_,_|unreachable!())?;
         assert!(!p.uses_time(&abi)?);

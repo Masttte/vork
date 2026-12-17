@@ -967,6 +967,8 @@ pub struct FrameOutput {
     /// Display-referred RGBA, 16 bits per component; filled for `ReadbackOutputs::color16`.
     pub rgba16: Vec<[u16; 4]>,
     pub depth_u16: Vec<u16>,
+    /// Multiply each packed depth count by this frame’s scale to obtain metres.
+    pub depth_unit_m: f32,
     pub ids: Vec<u16>,
     pub normals: Vec<u8>,
     pub motion: Vec<[u16; 2]>,
@@ -1180,6 +1182,7 @@ impl FrameReadback {
             rgba: Vec::new(),
             rgba16: Vec::new(),
             depth_u16: Vec::new(),
+            depth_unit_m: self.camera.depth_unit_m,
             ids: Vec::new(),
             normals: Vec::new(),
             motion: Vec::new(),
@@ -2148,7 +2151,7 @@ impl FrameSlot {
             "frame records {samples} sample passes but install reserved upload and timestamp regions for {}", s.plan.samples);
         let direct_batch = if color_enabled { self.view.direct_accumulate_batch() } else { None };
         let step_count = if let Some(b) = direct_batch {
-            first + (count - first).div_ceil(b) + usize::from(nominal_controls)
+            first + count.div_ceil(b) - first / b + usize::from(nominal_controls)
         } else {
             samples
         };
@@ -2168,11 +2171,8 @@ impl FrameSlot {
             && (r.adapter_info.backend != wgpu::Backend::Metal
                 || (count <= constants::METAL_BATCH_SAMPLES
                     && self.view.visibility_samples <= vork_slang::registry::MERGE_BATCH
-                    && group_ends[..samples - 1].iter().all(|end| !end)
+                    && group_ends[..step_count - 1].iter().all(|end| !end)
                     && !self.view.recording().steps.iter().any(crate::graph::Step::separates)));
-        // Diagnostic cuts must see already-published uniforms, like OIDN interop.
-        #[cfg(test)]
-        let batch=batch && r.test_gpu_segment_times.is_none();
         let mut finish_workers = batch.then(|| r.command_finish
             .get_or_init(crate::command_finish::CommandFinish::new).batch(crate::command_finish::batch_window(r)));
         let mut recording = None;
@@ -2234,16 +2234,41 @@ impl FrameSlot {
             sample_requests.iter().chain(&upper_requests).cloned().collect::<Vec<_>>()
         });
         let producer_requests = producer_requests.as_deref().unwrap_or(&sample_requests);
+        self.volume_generations = self.redo_sparse_cache
+            .take()
+            .filter(|(request, _)| request == &self.nominal_request)
+            .map(|(_, generations)| generations)
+            .unwrap_or_default();
         let mut producer_exposure = s.compute.as_ref().map(|compute| crate::compute::ExposureGuard::new(compute, &r.queue));
         if let Some(compute) = &s.compute {
             let previous = sample_requests.iter().map(|request| {
                 if self.exposure_cut { Ok(request.clone()) } else { request.previous(s.render.fps) }
             }).collect::<Result<Vec<_>>>()?;
+            let mut wanted = self.sparse_exposure_requests(s, &sample_requests, first, &volume_samples)?;
+            let mut pending = None;
+            let generations = &mut self.volume_generations;
             let frames = self.geometry_chain.computed_frames();
-            if !(span > 0. && (count > 1 || !upper_requests.is_empty()) && crate::computed_geometry::prepare_exposure(
+            // Sparse-only work needs chronological visits only for uncached live generations.
+            let retained = span > 0. && (count > 1 || !upper_requests.is_empty())
+                && (compute.has_exposure_outputs() || !wanted.is_empty())
+                && crate::computed_geometry::prepare_exposure(
                 r, s, frames, compute, producer_requests, &previous, request_at(0, 1)?, self.compute.is_some(),
                 self.retain_simulation_checkpoint, &mut self.simulation_checkpoint,
-            )?) {
+                |encoder, cursor, key| {
+                    let Some(missing) = wanted.remove(key) else { return Ok(()); };
+                    let captured = crate::sparse_volume::stage_generation(
+                        r, compute, cursor, &s.scene, &missing, encoder,
+                    )?;
+                    if let Some(older) = pending.replace((key.clone(), captured)) {
+                        crate::sparse_volume::finish_generation(r, &s.scene, generations, older)?;
+                    }
+                    Ok(())
+                },
+            )?;
+            if let Some(last) = pending {
+                crate::sparse_volume::finish_generation(r, &s.scene, generations, last)?;
+            }
+            if !retained {
                 {
                     let mut cursor = compute.cursor.lock().expect("compute cursor poisoned");
                     if self.compute.is_some() {
@@ -2263,12 +2288,6 @@ impl FrameSlot {
         self.view.realtime = self.realtime;
         self.sample_segments.begin_frame();
         self.sample_segments.set_stop(self.stop_still.clone());
-        self.volume_generations = self.redo_sparse_cache
-            .take()
-            .filter(|(request, _)| request == &self.nominal_request)
-            .map(|(_, generations)| generations)
-            .unwrap_or_default();
-        self.prefetch_volume_generations(r, s, &sample_requests[..count], first, &volume_samples)?;
         let mut i = first;
         let mut query_slot = first;
         while i < count {
@@ -2283,7 +2302,7 @@ impl FrameSlot {
             let batch_count = if stopping {
                 1
             } else if let Some(b) = direct_batch {
-                b.min(count - i)
+                crate::graph::delivery_count(i, count, b)
             } else {
                 1
             };
@@ -2424,6 +2443,7 @@ impl FrameSlot {
             cpu += start.elapsed().as_secs_f64() * 1000.;
         }
         if self.aborted_by_stop {
+            self.publication_sequence = None;
             self.invalidate_aborted_state(&mut shadow_changes, &mut image_changes);
         } else {
             if let Some(checks) = &self.publication_checks {
@@ -2502,17 +2522,12 @@ impl FrameSlot {
         image_changes.invalidate_all();
         image_changes.image_revision += 1;
     }
-    /// Capture every sparse generation this exposure's shutter samples read,
-    /// before the first sample. At most two generations, what one sample reads,
-    /// are staged at once: one copies while the previous one decodes. Samples
-    /// then only place and point at decoded generations.
-    fn prefetch_volume_generations(&mut self, r: &Renderer, s: &InstalledScene, requests: &[Request],
-        first: usize, volume_samples: &[Option<compute::SimulationShutterSample>]) -> Result<()> {
-        let (Some(compute), Some(dense)) = (&s.compute, &s.dense) else { return Ok(()); };
-        if volume_samples.is_empty() || dense.sparse_targets.is_empty() { return Ok(()); }
-        let mut cursor = compute.cursor.lock().expect("compute cursor poisoned");
-        // Without retained exposure snapshots, samples advance the producers.
-        if cursor.exposure.is_none() { return Ok(()); }
+    /// Select live fields to capture as the producers visit each shutter tick.
+    fn sparse_exposure_requests(&mut self, s: &InstalledScene, requests: &[Request],
+        first: usize, volume_samples: &[Option<compute::SimulationShutterSample>])
+        -> Result<std::collections::BTreeMap<compute::ComputeTimeKey, std::collections::BTreeSet<String>>> {
+        let (Some(compute), Some(dense)) = (&s.compute, &s.dense) else { return Ok(Default::default()); };
+        if dense.live_sparse.is_empty() { return Ok(Default::default()); }
         let mut wanted = std::collections::BTreeMap::<compute::ComputeTimeKey, (Request, std::collections::BTreeSet<String>)>::new();
         for (index, request) in requests.iter().enumerate().skip(first) {
             let upper = volume_samples.get(index).and_then(Option::as_ref);
@@ -2528,38 +2543,10 @@ impl FrameSlot {
                 self.volume_generations.read_recorded(takes, dense, Some(key), request)?;
             }
         }
-        let decode = |key: &compute::ComputeTimeKey, staged: Vec<(&vork_scene::v2::Geometry, crate::sparse_volume::Staged)>| {
-            use rayon::prelude::*;
-            let channels = staged.into_par_iter()
-                .map(|(geometry, staged)| Ok(crate::sparse_volume::by_buffer(geometry, staged.decode(&s.scene, true)?).collect::<Vec<_>>()))
-                .collect::<Result<Vec<_>>>()?;
-            Ok::<_, anyhow::Error>((key.clone(), channels.into_iter().flatten().collect::<Vec<_>>()))
-        };
-        let wanted = wanted.iter().map(|(key, (request, names))| (key, request, self.volume_generations.missing_sparse(Some(key), names)))
-            .filter(|(_, _, missing)| !missing.is_empty()).collect::<Vec<_>>();
-        let mut pending = std::collections::VecDeque::new();
-        let count = wanted.len();
-        for (index, (key, request, missing)) in wanted.into_iter().enumerate() {
-            let mut encoder = r.device.create_command_encoder(&Default::default());
-            compute.select_exposure_sample(&mut encoder, &mut cursor, request, compute::ExposureRead::Frame)?;
-            let mut staged = Vec::new();
-            for geometry in crate::sparse_volume::carriers(&s.scene, |name| missing.contains(name)) {
-                staged.push((geometry, crate::sparse_volume::stage(r, compute, &cursor, geometry,
-                    |name| missing.contains(name), &mut encoder)?));
-            }
-            // Samples start from the canonical pages, as after the producers ran.
-            if index + 1 == count { compute.restore_exposure_canonical(&mut encoder, &mut cursor); }
-            pending.push_back((key, staged, Some(r.queue.submit([encoder.finish()]))));
-            // Decode the older generation while the newer one copies.
-            let keep = usize::from(index + 1 != count);
-            while pending.len() > keep {
-                let (key, staged, submission) = pending.pop_front().unwrap();
-                r.wait(submission).map_err(|error| self.frame_device_error(error))?;
-                let (key, channels) = decode(key, staged)?;
-                self.volume_generations.insert_sparse(Some(key), channels);
-            }
-        }
-        Ok(())
+        Ok(wanted.into_iter().filter_map(|(key, (_, names))| {
+            let missing = self.volume_generations.missing_sparse(&dense.live_sparse, Some(&key), &names);
+            (!missing.is_empty()).then_some((key, missing))
+        }).collect())
     }
 
     fn encode_sample(
@@ -2765,7 +2752,8 @@ impl FrameSlot {
                 volume_sample.map(|sample| compute.request_key(&sample.next)).transpose()?),
             _ => (None, None),
         };
-        if let (Some(takes), Some(dense)) = (s.compute.as_ref().and_then(|c| c.takes.as_ref()), &s.dense)
+        let takes = s.compute.as_ref().and_then(|c| c.takes.as_ref());
+        if let (Some(takes), Some(dense)) = (takes, &s.dense)
             && !dense.sparse_targets.is_empty() {
             self.volume_generations.read_recorded(takes, dense, lower_key.as_ref(), &self.sample_request)?;
             if let Some(sample) = volume_sample {
@@ -2775,7 +2763,7 @@ impl FrameSlot {
         // Pages hold the upper generation only while this exposure still copies
         // dense cells or captures its sparse channels.
         let upper_sparse_missing = match (&s.dense, volume_sample) {
-            (Some(dense), Some(_)) => self.volume_generations.missing_sparse(upper_key.as_ref(), dense.sparse_next.keys()),
+            (Some(dense), Some(_)) => self.volume_generations.missing_sparse(&dense.live_sparse, upper_key.as_ref(), dense.sparse_next.keys()),
             _ => Default::default(),
         };
         let upper_pages = !upper_sparse_missing.is_empty() || volume_sample.is_some()
@@ -2791,10 +2779,7 @@ impl FrameSlot {
                     let dense = s.dense.as_ref().unwrap();
                     dense.capture_next(&mut encoder,&self.materials.as_ref().expect("dense frame table").records,
                         &self.volume_generations, lower_key.as_ref(), upper_key.as_ref());
-                    if !upper_sparse_missing.is_empty() {
-                        upper_sparse = Some(crate::sparse_volume::capture_selected(r,compute,cursor,&s.scene,
-                            |name|upper_sparse_missing.contains(name),&mut encoder,&mut self.sample_segments)?);
-                    }
+                    anyhow::ensure!(upper_sparse_missing.is_empty(), "missing staged upper sparse generation");
                 }
                 if let Some(instance_sample) = instance_sample {
                     compute.select_exposure_sample(&mut encoder, cursor, &instance_sample.next, crate::compute::ExposureRead::Frame)?;
@@ -2895,8 +2880,9 @@ impl FrameSlot {
                 if let Some(channels)=upper_sparse.take() {
                     generations.insert_sparse(upper_key.clone(),channels);
                 }
-                let missing=generations.missing_sparse(lower_key.as_ref(),dense.sparse_lower(upper_key.is_some()));
+                let missing=generations.missing_sparse(&dense.live_sparse, lower_key.as_ref(), dense.sparse_lower(upper_key.is_some()));
                 if let (Some(compute),Some(cursor)) = (&s.compute,compute_cursor.as_ref()) && !missing.is_empty() {
+                    anyhow::ensure!(cursor.exposure.is_none(), "missing staged lower sparse generation");
                     let channels=crate::sparse_volume::capture_selected(r,compute,cursor,&s.scene,
                         |name| missing.contains(name),&mut encoder,&mut self.sample_segments)?;
                     generations.insert_sparse(lower_key.clone(),channels);
@@ -2915,6 +2901,22 @@ impl FrameSlot {
                 if cursor.exposure.is_some() {
                     compute.select_exposure_sample(&mut encoder, cursor, &self.sample_request, crate::compute::ExposureRead::Frame)?;
                 }
+            }
+        }
+        // Postprocessing can need a new workspace before the exposure guard
+        // drops. Release spent shutter snapshots before entering the graph.
+        if let (Some(compute), Some(cursor)) = (&s.compute, compute_cursor.as_mut())
+            && cursor.exposure.is_some() {
+            if last_sample {
+                cursor.release_exposure_inputs(&[]);
+            } else if self.view.sample_index + self.view.sample_batch_count == self.view.sample_count {
+                // Only nominal controls follow final color. Previous placement
+                // can share a full snapshot with an earlier beauty sample.
+                let mut pending = vec![compute.request_key(&self.nominal_request)?];
+                if self.compute.is_some() && !self.exposure_cut {
+                    pending.push(compute.request_key(&self.nominal_request.previous(s.render.fps)?)?);
+                }
+                cursor.release_exposure_inputs(&pending);
             }
         }
         if let Some(compute)=&s.compute {compute.publish_queries(r,&mut encoder,&self.materials.as_ref().expect("compute query diagnostics").shader_errors);}
@@ -3554,7 +3556,9 @@ impl FrameSlot {
         let Some(checks) = &self.publication_checks else {return Ok(());};
         // A retained readback was validated before the generation changed. Its
         // delivery checks device and install health but has no new producers.
-        if self.completed.is_some() { return Ok(()); }
+        // A stopped submission is drained without delivering an image. It
+        // queued no publication receipts, even if this slot previously did.
+        if self.completed.is_some() || self.aborted_by_stop { return Ok(()); }
         let sequence = self.publication_sequence.context("submitted frame has no publication sequence")?;
         let mut checks = checks.lock().unwrap();
         match self.validate_publications(r, &mut checks, sequence, purpose, &mut map) {
@@ -4669,6 +4673,59 @@ mod profiling_tests {
         Ok(())
     }
 
+    #[test]
+    #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
+    fn instance_presence_changes_rebuild_the_tlas() -> Result<()> {
+        // #6714: a shot cut flips one mesh among many static ones. Its few
+        // changed object bytes stay under the motion budget, and an animated
+        // instanced mover has already spent the exposure's full build on an
+        // earlier shutter sample, so without a required build the cut sample
+        // refits a tree built around the hidden placeholder point. Plain meshes
+        // publish flags through host rows, instanced ones through shared poses.
+        let renderer = crate::test_renderer()?;
+        for instanced in [false, true] {
+            let mut shot = serde_json::json!({"type":"mesh","name":"shot","geometry":"triangle","active":[1,2]});
+            if instanced {
+                shot["instances"] = serde_json::json!({"attributes":{"TRANSLATION":"offsets"}});
+            }
+            let mut value = serde_json::json!({
+                "version":2,
+                "render":{"resolution":[16,16],"fps":4,"duration":3,"motion_blur":{"shutter":0.8},
+                    "settings":{"integrator":"raster","samples":4,"seed":11,"denoiser":null,"fast_gi":null,"shadow_method":"ray"}},
+                "buffers":{"p":{"type":"vec3","data":[[-1,-1,-3],[1,-1,-3],[0,1,-3]]},
+                    "offsets":{"type":"vec3","data":[[-0.5,0,0],[0,0,0],[0.5,0,0]]}},
+                "geometry":{"triangle":{"attributes":{"POSITION":"p"}}},
+                "nodes":[{"type":"camera"},shot,{"type":"light","shape":"sun","energy":3.141593},
+                    {"type":"mesh","name":"mover","geometry":"triangle",
+                     "instances":{"attributes":{"TRANSLATION":"offsets"}},
+                     "animation":[{"tracks":[{"path":["translation"],"keys":[[0,[0,0,-1]],[3,[0.3,0,-1]]]}]}]}]
+            });
+            for index in 0..12 {
+                value["nodes"].as_array_mut().unwrap().push(serde_json::json!({
+                    "type":"mesh","name":format!("static-{index}"),"geometry":"triangle",
+                    "translation":[(index % 4) as f32 * 0.4 - 0.6,(index / 4) as f32 * 0.3 - 0.3,-0.5]
+                }));
+            }
+            let installed = renderer.install(vork_scene::v2::from_test_value(value)?, Path::new("."))?;
+            let mut slot = installed.create_frame_slot(&renderer, crate::ReadbackPrecision::Float)?;
+            assert!(slot.instance_poses.is_some(), "the mover publishes through shared poses");
+            let mut rebuilds = Vec::new();
+            // Exposures at 0.5 and 1.5 keep visibility; those at 1 and 2 cross the
+            // window's edges between their shutter samples.
+            for time in [0.5, 1., 1.5, 2.] {
+                slot.submit(&installed, &renderer, time)?;
+                slot.collect(&renderer)?;
+                rebuilds.push(slot.rays.as_ref().unwrap().rebuilds);
+            }
+            let builds = |i: usize| rebuilds[i] - rebuilds[i - 1];
+            assert_eq!(builds(2), 1, "a steady exposure builds once (instanced={instanced}): {rebuilds:?}");
+            assert!(builds(1) > builds(2), "appearance must rebuild (instanced={instanced}): {rebuilds:?}");
+            assert!(builds(3) > builds(2), "disappearance must rebuild (instanced={instanced}): {rebuilds:?}");
+        }
+        renderer.errors.check()?;
+        Ok(())
+    }
+
     fn check_authored_shader(code: u32, expected: &str, dependent: bool) -> Result<()> {
         let (r, installed) = publication_fixture()?;
         let mut producer = installed.create_frame_slot(&r, Default::default())?;
@@ -4679,10 +4736,7 @@ mod profiling_tests {
             }
         }
         producer.submit(&installed, &r, 0.)?;
-        r.queue.write_buffer(producer.shader_error_readback.as_ref().unwrap(), 0, bytemuck::cast_slice(&[code, 17]));
-        // The injected GPU write follows the fence recorded by submit. Finish it
-        // before mapping the receipt, as an in-frame shader write would have.
-        r.wait(Some(crate::command_finish::Segments::flush(&r.queue)))?;
+        write_shader_diagnostics(&r, &producer, &[code, 17])?;
         let error = if dependent {
             successor.submit(&installed, &r, 1.)?;
             successor.collect(&r)
@@ -5043,9 +5097,32 @@ mod profiling_tests {
         Ok((renderer, installed))
     }
 
-    fn write_shader_code(r: &Renderer, slot: &FrameSlot, code: u32) {
-        r.queue.write_buffer(slot.shader_error_readback.as_ref().unwrap(), 0, &code.to_le_bytes());
-        crate::command_finish::Segments::flush(&r.queue);
+    #[test]
+    #[ignore = "requires supported GPU and pinned Slang"]
+    fn stopped_frame_without_publication_keeps_install_usable() -> Result<()> {
+        let (r, installed) = publication_fixture()?;
+        let mut slot = installed.create_frame_slot(&r, Default::default())?;
+        slot.publication_checks = Some(installed.transients.publication_checks.clone());
+        for time in [0., 1.] {
+            slot.stop_still = Some(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)));
+            slot.submit(&installed, &r, time)?;
+            assert!(slot.aborted_by_stop);
+            assert!(slot.publication_sequence().is_none());
+            assert!(slot.collect_readback(&r)?.readback.is_none());
+
+            slot.stop_still = None;
+            slot.submit(&installed, &r, time)?;
+            assert!(slot.publication_sequence().is_some());
+            assert!(slot.collect_readback(&r)?.readback.is_some());
+        }
+        Ok(())
+    }
+
+    fn write_shader_diagnostics(r: &Renderer, slot: &FrameSlot, words: &[u32]) -> Result<()> {
+        r.queue.write_buffer(slot.shader_error_readback.as_ref().unwrap(), 0, bytemuck::cast_slice(words));
+        // The frame and publication fences predate these test writes. Complete
+        // the injection before collection maps any of the diagnostic buffers.
+        r.wait(Some(crate::command_finish::Segments::flush(&r.queue)))
     }
 
     #[test]
@@ -5058,10 +5135,10 @@ mod profiling_tests {
             slot.publication_checks = Some(installed.transients.publication_checks.clone());
         }
         a.submit(&installed, &r, 0.)?;
-        write_shader_code(&r, &a, constants::PATH_BOUNDARY_OVERFLOW);
+        write_shader_diagnostics(&r, &a, &[constants::PATH_BOUNDARY_OVERFLOW])?;
         a.collect(&r).err().context("producer accepted")?.downcast::<FrameRedo>()?;
         b.submit(&installed, &r, 1.)?;
-        write_shader_code(&r, &b, vork_slang::registry::DISPLAY_NONFINITE);
+        write_shader_diagnostics(&r, &b, &[vork_slang::registry::DISPLAY_NONFINITE])?;
         b.collect(&r).err().context("dependent accepted")?.downcast::<FrameRedo>()?;
         installed.transients.check_recording()
     }
@@ -5081,7 +5158,7 @@ mod profiling_tests {
         }
         cache.submit(&installed, &r, 0.)?;
         later.submit(&installed, &r, 1.)?;
-        write_shader_code(&r, &later, constants::PATH_BOUNDARY_OVERFLOW);
+        write_shader_diagnostics(&r, &later, &[constants::PATH_BOUNDARY_OVERFLOW])?;
         cache.collect(&r)?;
         later.collect(&r).err().context("later frame accepted")?.downcast::<FrameRedo>()?;
         Ok(())
@@ -5103,7 +5180,7 @@ mod profiling_tests {
         slot.publication_checks = Some(installed.transients.publication_checks.clone());
         slot.submit(&installed, &r, 0.)?;
         r.queue.write_buffer(&status, 0, &1u32.to_le_bytes());
-        write_shader_code(&r, &slot, vork_slang::registry::RADIANCE_NONFINITE);
+        write_shader_diagnostics(&r, &slot, &[vork_slang::registry::RADIANCE_NONFINITE])?;
         let redo = slot.collect(&r).err().context("probe miss accepted")?.downcast::<FrameRedo>()?;
         assert_eq!(redo.0.probe_pages, slot.reservations.probe_pages + 1);
         installed.transients.check_recording()
@@ -5116,7 +5193,7 @@ mod profiling_tests {
         for (code, retry) in [(vork_slang::registry::CAMERA_RAY_INVALID, false), (vork_slang::registry::DISPLAY_NONFINITE, true)] {
             let mut slot = installed.create_frame_slot(&r, Default::default())?;
             slot.submit(&installed, &r, 0.)?;
-            write_shader_code(&r, &slot, code);
+            write_shader_diagnostics(&r, &slot, &[code])?;
             let own = slot.collect_readback_inner(&r);
             assert!(own.is_err());
             let verdict = collected(Err(FrameRedo(Reservations::default()).into()), own);
@@ -5828,7 +5905,7 @@ mod path_chunk_plane_tests {
     #[test]
     #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
     fn stream_photon_wavefront_drains_long_third_batch_before_eye_shading() -> Result<()> {
-        let make_scene = |samples: u32| -> Result<vork_scene::v2::Scene> {
+        let make_scene = |samples: u32, static_open: bool, aov: bool| -> Result<vork_scene::v2::Scene> {
             let mut doc = serde_json::json!({
                 "version": 2,
                 "render": {
@@ -5897,6 +5974,16 @@ mod path_chunk_plane_tests {
                     }]
                 }]
             });
+            if aov {
+                doc["render"]["aovs"] = serde_json::json!([{"name":"floor","type":"value"}]);
+                doc["programs"] = serde_json::json!({"floor":{"source":
+                    "import vork; struct Inputs { Aov mask; }; Closure surface(ShadingContext ctx, Inputs i) { Closure c={}; c.base_color=float3(.5); c.base_weight=1.; return c; } void aov(ShadingContext ctx, Inputs i, inout AovOutputs o) { write_aov(o,i.mask,1.); }"}});
+                doc["materials"]["matte"] = serde_json::json!({"program":"floor","inputs":{"mask":{"aov":"floor"}}});
+            }
+            if static_open {
+                doc.as_object_mut().unwrap().remove("animation");
+                doc["nodes"].as_array_mut().unwrap().retain(|node| node["name"] != "shutter");
+            }
             vork_std::expand_scene(&mut doc, Path::new("."))?;
             let mut scene = vork_scene::Scene::from_json(&serde_json::to_vec(&doc)?)?;
             let overrides = serde_json::from_value(serde_json::json!({
@@ -5929,7 +6016,7 @@ mod path_chunk_plane_tests {
             let mut r = crate::test_renderer()?;
             r.device_memory = device_mem;
 
-            let mut warmed = r.install(make_scene(samples)?, Path::new("."))?;
+            let mut warmed = r.install(make_scene(samples, false, false)?, Path::new("."))?;
             ensure!(warmed.photon_caustics, "samples={samples}: expected photon_caustics=true");
             let mut warm_slot = warmed.create_frame_slot(&r, ReadbackPrecision::Float)?;
             for _ in 0..warm_t0_frames {
@@ -5955,7 +6042,7 @@ mod path_chunk_plane_tests {
             );
             let warm_pixels = warm_out.linear_rgba.context("missing warmed linear pixels")?;
 
-            let mut cold = r.install(make_scene(samples)?, Path::new("."))?;
+            let mut cold = r.install(make_scene(samples, false, false)?, Path::new("."))?;
             ensure!(cold.photon_caustics, "samples={samples}: expected photon_caustics=true");
             let mut cold_slot = cold.create_frame_slot(&r, ReadbackPrecision::Float)?;
             let cold_out = cold.render_frame(&r, &mut cold_slot, 1.0)?;
@@ -5979,6 +6066,160 @@ mod path_chunk_plane_tests {
                  warm_peak={warm_peak:.4}, cold_peak={cold_peak:.4})"
             );
             crate::test_linear::assert_linear_eq(&warm_pixels, &cold_pixels);
+            if samples == 4 {
+                // Deliver the first photon batch in two pieces. The restarted
+                // light pass must use the same photon paths as the full pass.
+                let mut scene = make_scene(8, true, false)?;
+                let profile = vork_scene::Profile::parse("fixed",
+                    br#"{"version":5,"base":"std/path","sampling":{"samples":8,"noise_target":null}}"#)?;
+                scene.apply_settings(profile.resolve(&Default::default())?)?;
+                let outputs = ReadbackOutputs {
+                    float: FloatOutputs { color: true, ..FloatOutputs::NONE },
+                    ..Default::default()
+                };
+                let mut installed = r.install_with_options(scene, Path::new("."), InstallOptions {
+                    readback: outputs, ..Default::default()
+                })?;
+                ensure!(installed.photon_caustics, "expected photon caustics");
+                let mut slot = installed.create_frame_slot(&r, ReadbackPrecision::Float)?;
+                ensure!(slot.view.direct_accumulate_batch().is_some_and(|batch| batch > 1),
+                    "expected batched direct color accumulation");
+                let mut full = Vec::new();
+                for (first, end) in [(0, 8), (0, 1), (1, 8)] {
+                    slot.sample_window = Some(crate::shot::SampleWindow { first, end, budget: 8, denoise: Some(false) });
+                    let pixels = installed.render_frame_readback(&r, &mut slot, 1., outputs)?.unpack()?
+                        .linear_rgba.context("missing split exposure beauty")?;
+                    if first != 0 { crate::test_linear::assert_linear_eq(&full, &pixels); }
+                    else if end == 8 { full = pixels; }
+                }
+
+                // Keep the emitted paths fixed and halve only the resident film.
+                // Compare raw maps within a run. Across launches, atomic insertion
+                // order can differ, so compare bucket membership by slot.
+                r.device_memory = 512 << 20;
+                for deferred in [false, true] {
+                    let mut reference = None;
+                    for split_film in [false, true] {
+                        use vork_slang::registry::*;
+                        let mut scene = make_scene(18, true, false)?;
+                        let profile = vork_scene::Profile::parse("fixed",
+                            br#"{"version":5,"base":"std/path","sampling":{"samples":18,"noise_target":null}}"#)?;
+                        scene.apply_settings(profile.resolve(&Default::default())?)?;
+                        let mut requested = outputs;
+                        requested.path_passes.denoise_guides = deferred;
+                        r.test_path_launches = Some(std::sync::Mutex::new(crate::graph::TestPathLaunches {
+                            max_rays: 8192, capture_map: true, split_film, ..Default::default()
+                        }));
+                        let mut installed = r.install_with_options(scene, Path::new("."), InstallOptions {
+                            readback: requested, ..Default::default()
+                        })?;
+                        let mut slot = installed.create_frame_slot(&r, ReadbackPrecision::Float)?;
+                        assert_eq!(slot.view.direct_accumulate_batch(), (!deferred).then_some(4));
+                        slot.sample_window = Some(crate::shot::SampleWindow { first: 0, end: 4, budget: 18, denoise: Some(false) });
+                        installed.render_frame_readback(&r, &mut slot, 1., requested)?.unpack()?;
+                        let observed = r.test_path_launches.take().unwrap().into_inner().unwrap();
+                        assert_eq!(observed.emitted, [8192]);
+                        assert_eq!(observed.maps.len(), if split_film { 3 } else { 2 });
+                        let mut initial = Vec::<u32>::new();
+                        for (i, (finalized, copy)) in observed.maps.into_iter().enumerate() {
+                            assert_eq!(finalized, i == 0);
+                            let (tx, rx) = std::sync::mpsc::channel();
+                            copy.map_async(wgpu::MapMode::Read, .., move |status| { let _ = tx.send(status); });
+                            r.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None })?;
+                            rx.recv()??;
+                            let bytes = copy.get_mapped_range(..);
+                            let words: &[u32] = bytemuck::cast_slice(&bytes);
+                            if finalized { initial.extend_from_slice(words); }
+                            else { ensure!(words == initial, "camera reset changed the photon map"); }
+                        }
+                        let records = initial.len() - observed.emitted[0] as usize * PHOTON_RECORD_WORDS as usize;
+                        let base = records - 2 * PHOTON_BUCKETS as usize;
+                        let mut deposits = std::collections::BTreeMap::new();
+                        let mut collision = false;
+                        for bucket in 0..PHOTON_BUCKETS as usize {
+                            let mut link = initial[base + bucket];
+                            while link != 0 {
+                                let at = records + (link - 1) as usize * PHOTON_RECORD_WORDS as usize;
+                                let flux = at + PHOTON_FLUX as usize;
+                                assert!(deposits.insert(link, (bucket, initial[flux..flux+3].to_vec())).is_none());
+                                link = initial[at + PHOTON_NEXT as usize];
+                                collision |= link != 0;
+                            }
+                        }
+                        assert!(collision, "need multiple surviving deposits in one bucket");
+                        let fb = (1 + PHOTON_MAX_CASTERS * PHOTON_CASTER_STRIDE) as usize;
+                        let pilot = &initial[fb + 16..fb + 25];
+                        assert!(pilot[0] > 0);
+                        eprintln!("map deferred={deferred} split={split_film} survivors={} visible={}", deposits.len(), pilot[0]);
+                        let signature = (deposits, pilot.to_vec());
+                        if let Some(single) = &reference { ensure!(&signature == single, "split changed photon deposits or feedback"); }
+                        else { reference = Some(signature); }
+                    }
+                }
+
+                // A four-plane RGBA AOV fits the 48 MiB device's output
+                // allowance. Four additional guide planes would displace
+                // emitted photons. Exercise both sides of a split delivery.
+                for (mib, deferred, aov) in [(64, false, false), (64, true, false),
+                                             (48, false, false), (48, true, true)] {
+                    r.device_memory = mib << 20;
+                    let mut scene = make_scene(18, true, aov)?;
+                    let profile = vork_scene::Profile::parse("fixed",
+                        br#"{"version":5,"base":"std/path","sampling":{"samples":18,"noise_target":null}}"#)?;
+                    scene.apply_settings(profile.resolve(&Default::default())?)?;
+                    scene.render.resolution = [128, mib as u32];
+                    let mut requested = outputs;
+                    requested.path_passes.denoise_guides = deferred;
+                    requested.aovs = aov;
+                    let mut installed = r.install_with_options(scene, Path::new("."), InstallOptions {
+                        readback: requested, ..Default::default()
+                    })?;
+                    let mut slot = installed.create_frame_slot(&r, ReadbackPrecision::Float)?;
+                    assert_eq!(slot.view.direct_accumulate_batch(), (!deferred).then_some(4));
+                    let probe = installed.graph.views.entries[installed.graph.views.camera].path_probe.clone();
+                    // Observe the GPU closest queue after installation so
+                    // the test observer cannot influence admission.
+                    r.test_path_launches = Some(std::sync::Mutex::new(crate::graph::TestPathLaunches {
+                        max_rays: u32::MAX, ..Default::default()
+                    }));
+                    let mut reference = None;
+                    for (first, end) in [(0, 18), (0, 6), (6, 18)] {
+                        slot.sample_window = Some(crate::shot::SampleWindow { first, end, budget: 18, denoise: Some(false) });
+                        let frame = installed.render_frame_readback(&r, &mut slot, 1., requested)?.unpack()?;
+                        let emitted = std::mem::take(&mut r.test_path_launches.as_ref().unwrap().lock().unwrap().emitted);
+                        eprintln!("photons {mib} {deferred} {first} {end} {emitted:?}");
+                        assert!(emitted.first().is_some_and(|&n| n > 0 && emitted.iter().all(|&m| n == m)));
+                        if first == 0 && end == 18 {
+                            reference = Some((frame, emitted[0]));
+                            probe.take_photon_launches();
+                            continue;
+                        }
+                        let (full, count) = reference.as_ref().unwrap();
+                        assert_eq!(*count, emitted[0]);
+                        if first != 0 {
+                            use crate::test_linear::assert_linear_eq;
+                            assert_linear_eq(full.linear_rgba.as_ref().unwrap(), frame.linear_rgba.as_ref().unwrap());
+                            if deferred {
+                                assert_linear_eq(full.denoising_albedo.as_ref().unwrap(), frame.denoising_albedo.as_ref().unwrap());
+                                assert_linear_eq(full.denoising_normal.as_ref().unwrap(), frame.denoising_normal.as_ref().unwrap());
+                            }
+                            if aov {
+                                assert!(frame.aovs["floor"].pixels.iter().any(|p| p[0] > 0.));
+                                assert_linear_eq(&full.aovs["floor"].pixels, &frame.aovs["floor"].pixels);
+                            }
+                        }
+                        let actual = probe.take_photon_launches();
+                        assert_eq!(emitted.len(), actual.len());
+                        match (first, deferred) {
+                            (0, false) => assert_eq!(actual, [(0, 4), (4, 2)]),
+                            (0, true) => assert_eq!(actual, [(0, 4), (4, 4)]),
+                            (_, false) => assert_eq!(actual, [(6, 2), (8, 4), (12, 4), (16, 2)]),
+                            (_, true) => assert_eq!(actual, [(8, 4), (12, 4), (16, 2)]),
+                        }
+                    }
+                    r.test_path_launches = None;
+                }
+            }
         }
         Ok(())
     }
@@ -6117,19 +6358,27 @@ mod path_chunk_plane_tests {
         let r = crate::test_renderer()?;
         let mut hd = r.install(make_scene([1920, 1080], 32, false)?, Path::new("."))?;
         ensure!(hd.photon_caustics, "hd: expected photon_caustics=true");
-        r.path_pool.clear();
         let mut hd_slot = hd.create_frame_slot(&r, ReadbackPrecision::Float)?;
-        let hd_blockers = r.path_pool.allocated_bytes("queued shadow blocker nodes");
-        let hd_out = hd.render_frame(&r, &mut hd_slot, 0.0)?;
-        let hd_pixels = hd_out.linear_rgba.context("missing hd pixels")?;
-        ensure!(hd_pixels.iter().all(|p| p.iter().all(|c| c.is_finite())), "hd: non-finite pixel");
-        let min_hd_photon_bytes = u64::from(vork_slang::registry::PHOTON_IDS)
+        let hd_map_bytes = hd_slot
+            .view
+            .steps
+            .iter()
+            .find_map(crate::graph::Step::path_photon_map_bytes)
+            .context("hd: frame slot is missing the photon map")?;
+        let metadata_bytes = crate::passes::path::photon_map_words(hd.light_plan.capacity(), 0, 0) * 4;
+        let record_bytes = hd_map_bytes
+            .checked_sub(metadata_bytes)
+            .context("hd: photon map is smaller than its metadata")?;
+        let expected_record_bytes = u64::from(vork_slang::registry::PHOTON_IDS)
             * u64::from(vork_slang::registry::PHOTON_RECORD_WORDS)
             * 4;
         ensure!(
-            hd_blockers >= min_hd_photon_bytes,
-            "hd: blocker buffer ({hd_blockers} B) smaller than PHOTON_IDS records ({min_hd_photon_bytes} B)"
+            record_bytes == expected_record_bytes,
+            "hd: photon record storage ({record_bytes} B) differs from PHOTON_IDS records ({expected_record_bytes} B)"
         );
+        let hd_out = hd.render_frame(&r, &mut hd_slot, 0.0)?;
+        let hd_pixels = hd_out.linear_rgba.context("missing hd pixels")?;
+        ensure!(hd_pixels.iter().all(|p| p.iter().all(|c| c.is_finite())), "hd: non-finite pixel");
         Ok(())
     }
 }

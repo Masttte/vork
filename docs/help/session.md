@@ -172,7 +172,11 @@ in (0,1]) to a single-still 3D render (std/final, std/previs, std/path, or a cus
 profile) to hold a target frame time while scrubbing or orbiting. While at or view changes,
 the engine drops secondary effects and denoising first and scales resolution on discrete
 rungs (never below min_scale, holding one steady size through a movement), returning pixels
-at the rendered width and height. Cold authored shaders render immediately with shipped
+at the rendered width and height. During downscaling, the primary camera keeps the
+requested film and aspect. Its UVs span the returned grid. Use target_resolution for
+the film and resolution for pixel dimensions. The scale reports the chosen rung
+before per-axis rounding and pixel floors, or 1 for a full-size grid.
+Cold authored shaders render immediately with shipped
 stand-ins while compiling on background threads, then swap in automatically. Repeating the
 same budgeted request after camera and time stop refines progressively back to full
 resolution, full effects, full samples and denoising until result.frame_budget.refined is

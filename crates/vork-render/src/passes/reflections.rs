@@ -803,7 +803,12 @@ void numerical_test(uint3 id : SV_DispatchThreadID) {
             let u = (float2(x,y)+.5)/64.;
             let sample = emitter_sample_li<Key>(light,0u,world,u,0u,proposal);
             let replay = emitter_eval_proposal_li<Key>(light,world,sample.direction,proposal);
-            if (sample.pdf <= 0. || !isfinite(sample.pdf) || sample.pdf != replay.pdf) {
+            if (grazing) {
+                result[9u + id.x*4096u + y*64u + x] =
+                    float4(sample.endpoint.xy, sample.pdf, replay.pdf);
+            }
+            if (!(sample.pdf > 0. && replay.pdf > 0.) || !isfinite(sample.pdf)
+                || !isfinite(replay.pdf) || (!grazing && sample.pdf != replay.pdf)) {
                 ++invalid;
                 continue;
             }
@@ -825,14 +830,28 @@ void numerical_test(uint3 id : SV_DispatchThreadID) {
         let pipeline = crate::medium::test_pipeline(
             &renderer, &source, &crate::medium::Native::default(), &entries, (1, 1, 1),
         )?;
-        let output = crate::init(&renderer.device, "rectangle proposal distribution", &[0u8; 9 * 16],
+        let output = crate::init(&renderer.device, "rectangle proposal distribution", &vec![0u8; (9 + 2 * 4096) * 16],
             wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC);
         let bind = renderer.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
             layout: &pipeline.get_bind_group_layout(0),
             entries: &[entry(0, output.as_entire_binding())],
         });
-        let values = compute_vec4_count(&renderer, &pipeline, &bind, &output, 3, 9)?;
+        let values = compute_vec4_count(&renderer, &pipeline, &bind, &output, 3, 9 + 2 * 4096)?;
+        let (values, planar) = values.split_at(9);
+        // Uniform area on z = -1 gives dOmega = dA / r³. Compute r from
+        // the endpoint in f64, independent of both float distance paths.
+        // For replay r = 1/|direction.z|, so relative direction error is
+        // amplified threefold in the PDF. Allow four float epsilons for
+        // normalization and another eight for projection, squaring and division.
+        let bound = (3. * 4. + 8.) * f64::from(f32::EPSILON);
+        for (i, row) in planar.iter().enumerate() {
+            let [x, y, sample, replay] = row.map(f64::from);
+            let expected = (x*x + y*y + 1.).powf(1.5) / (2500. * 5000.);
+            for pdf in [sample, replay] {
+                assert!((pdf / expected - 1.).abs() <= bound, "planar {i}: {row:?} vs {expected}");
+            }
+        }
         let solid_angle = |x0: f64, x1: f64, y0: f64, y1: f64, z: f64| {
             let corner = |x: f64, y: f64| (x * y).atan2(z * (x * x + y * y + z * z).sqrt());
             corner(x1, y1) - corner(x0, y1) - corner(x1, y0) + corner(x0, y0)
@@ -857,8 +876,8 @@ void numerical_test(uint3 id : SV_DispatchThreadID) {
                 let expected = solid_angle(xs[x], xs[x + 1], ys[y], ys[y + 1], z);
                 let expected_count = if grazing { 0.25 } else { expected / whole };
                 let count = f64::from(output[1][bin]);
-                let measured = f64::from(output[2][bin]);
                 assert!((count - expected_count).abs() < 0.02, "case {case}, bin {bin}: {count} vs {expected_count}");
+                let measured = f64::from(output[2][bin]);
                 assert!((measured / expected - 1.).abs() < 0.05, "case {case}, bin {bin}: {measured} vs {expected}");
             }
         }
@@ -1150,7 +1169,7 @@ import vork_control_sample;
     fn folded_mesh_depth_stays_on_near_surface() -> Result<()> {
         let renderer = crate::test_renderer()?;
         let mut json: serde_json::Value = serde_json::from_str(include_str!("../../tests/fixtures/depth-folds.json"))?;
-        json["render"]["settings"] = serde_json::json!({"integrator": "path", "samples": 4, "denoiser": null});
+        json["render"]["settings"] = serde_json::json!({"integrator": "raster"});
         let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
         // Under 4x MSAA, pixel (167, 108) covers the near fold on samples 0..2
         // and the rear fold on samples 2..4: a shared object, separate objects

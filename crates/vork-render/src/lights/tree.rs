@@ -86,14 +86,24 @@ pub(crate) struct Tree {
 pub(crate) fn analytic_sources(lights: &[Light]) -> Vec<Source> {
     let mut out = Vec::new();
     for (identity, light) in lights.iter().enumerate() {
-        let p = Vec3::from_slice(&light.position);
+        let p = Vec3::from_slice(&light.position).as_dvec3();
         let kind = light.position[3] as u32;
         let radius = if kind == 3 {
-            (Vec3::from_slice(&light.emitter_u).abs() + Vec3::from_slice(&light.emitter_v).abs())
+            (Vec3::from_slice(&light.emitter_u).as_dvec3().abs() + Vec3::from_slice(&light.emitter_v).as_dvec3().abs())
                 * 0.5
         } else {
-            Vec3::splat(if kind == 0 { 0. } else { light.params[1] })
+            glam::DVec3::splat(if kind == 0 { 0. } else { f64::from(light.params[1]) })
         };
+        // Continuation rays are culled against these boxes. Round nonzero
+        // extents outward even when adding the radius rounds back to the center.
+        let mut lower = (p - radius).as_vec3();
+        let mut upper = (p + radius).as_vec3();
+        for axis in 0..3 {
+            if radius[axis] > 0. {
+                lower[axis] = lower[axis].next_down().max(f32::MIN);
+                upper[axis] = upper[axis].next_up().min(f32::MAX);
+            }
+        }
         let power = light.radiance[..3]
             .iter()
             .zip(crate::constants::LUMINANCE_REC709)
@@ -102,7 +112,7 @@ pub(crate) fn analytic_sources(lights: &[Light]) -> Vec<Source> {
         out.push(Source {
             kind: Kind::Analytic,
             identity: identity as u32,
-            bounds: (p - radius, p + radius),
+            bounds: (lower, upper),
             power: power.max(0.),
             infinite: kind == 0,
             emission_cone: (kind == 3 && light.emitter_v[3] != 0.).then(||

@@ -96,7 +96,9 @@ struct SmokeCorrectDomain {
 #endif
 #if defined(SMOKE_SPARSE) && !defined(SMOKE_AMBIENT_EDGE)
         int3 e = int3(0); e[a] = 1;
-        return new_index(p) == 0xffffffffu || new_index(p - e) == 0xffffffffu;
+        // Only missing interior rows form tile walls. A physical open face
+        // takes its residency from the adjacent interior cell.
+        return new_index(p) == 0xffffffffu || new_index(max(p - e, int3(0))) == 0xffffffffu;
 #else
         return false;
 #endif

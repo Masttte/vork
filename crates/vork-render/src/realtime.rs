@@ -126,7 +126,6 @@ pub struct StillKey {
 /// Planned per-frame execution parameters produced by [`Controller::plan`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FramePlan {
-    pub resolution: [u32; 2],
     pub scale: f64,
     pub samples: u32,
     pub tier: RealtimeTier,
@@ -157,14 +156,9 @@ pub fn scaled_resolution(target: [u32; 2], scale: f64, min_scale: f64) -> ([u32;
     };
     let w = scale_side(target[0]);
     let h = scale_side(target[1]);
-    let actual_scale = (f64::from(w) / f64::from(target[0].max(1))).min(1.0);
-    // Keep clean rung reporting when within rounding tolerance.
-    let reported_scale = if (actual_scale - clamped).abs() <= 2.0 / f64::from(target[0].max(1)) {
-        clamped
-    } else {
-        actual_scale
-    };
-    ([w, h], reported_scale)
+    // A shot edit may change the film before delivery. Keep the rung
+    // even if this particular grid already hits both pixel floors.
+    ([w, h], clamped)
 }
 
 fn rungs_for(min_scale: f64) -> Vec<f64> {
@@ -215,7 +209,7 @@ struct LockedScale {
 #[derive(Clone, Copy, Debug)]
 struct StillState {
     tier: RealtimeTier,
-    scale: f64,
+    full_size: bool,
     samples: u32,
     frame_ms: f64,
 }
@@ -281,18 +275,17 @@ impl Controller {
                 // Re-calibrate if the requested budget shifted substantially (e.g. 33 ms -> 16 ms).
                 (entry.target_ms - budget.target_ms).abs() / budget.target_ms.max(1.0) <= 0.25
             });
-            let (chosen_scale, samples_fast) = match locked {
+            let (scale, samples_fast) = match locked {
                 Some(entry) => (entry.scale.clamp(min_scale, 1.0), entry.samples_fast),
                 None => (1.0, false),
             };
-            let (resolution, scale) = scaled_resolution(still_key.target_resolution, chosen_scale, min_scale);
             let samples = if scale >= 0.999 && target_samples >= 2 && samples_fast {
                 2
             } else {
                 1
             };
             let overrides = RealtimeOverrides::for_tier(tier, has_secondary, has_denoise);
-            return FramePlan { resolution, scale, samples, tier, overrides, moving: true };
+            return FramePlan { scale, samples, tier, overrides, moving: true };
         };
 
         // Stationary refinement: camera and time stopped on this key (even if other
@@ -300,7 +293,7 @@ impl Controller {
         if let Some(locked) = self.locked_scales.get_mut(&lock_key) {
             locked.over_budget_streak = 0;
         }
-        let (tier, chosen_scale, samples) = if prev.scale < 0.999 {
+        let (tier, samples) = if !prev.full_size {
             // Step 1: snap to full ceiling resolution first for a crisp still.
             let tier = if has_secondary || has_denoise {
                 RealtimeTier::Direct
@@ -312,19 +305,19 @@ impl Controller {
             } else {
                 1
             };
-            (tier, 1.0, samples)
+            (tier, samples)
         } else if shaders_pending > 0 && (prev.tier == RealtimeTier::Direct || (!has_secondary && !has_denoise)) {
             // Keep fast full-res direct updates while custom shaders finish compiling.
-            (prev.tier, 1.0, 1)
+            (prev.tier, 1)
         } else if prev.tier == RealtimeTier::Direct && (has_secondary || has_denoise) {
             if has_secondary {
                 // Step 2: bring in GI, reflections, and subsurface with a fast
                 // intermediate sample count before the full denoised Final pass.
                 let step_samples = 2.min(target_samples);
-                (RealtimeTier::Indirect, 1.0, step_samples)
+                (RealtimeTier::Indirect, step_samples)
             } else {
                 // Denoise-only profile: jump straight to final.
-                (RealtimeTier::Final, 1.0, target_samples)
+                (RealtimeTier::Final, target_samples)
             }
         } else if prev.tier == RealtimeTier::Indirect {
             if prev.samples * 2 < target_samples
@@ -332,19 +325,19 @@ impl Controller {
                 && prev.frame_ms > budget.target_ms * 4.0
             {
                 // Only add an intermediate Indirect rung for very high-sample custom profiles.
-                (RealtimeTier::Indirect, 1.0, (prev.samples.saturating_mul(2)).min(target_samples / 2))
+                (RealtimeTier::Indirect, (prev.samples.saturating_mul(2)).min(target_samples / 2))
             } else {
                 // Final step: full profile quality + OIDN.
-                (RealtimeTier::Final, 1.0, target_samples)
+                (RealtimeTier::Final, target_samples)
             }
         } else {
             // Already at Final tier at 1.0x (either waiting for shaders_pending == 0 or refined).
-            (RealtimeTier::Final, 1.0, target_samples)
+            (RealtimeTier::Final, target_samples)
         };
 
-        let (resolution, scale) = scaled_resolution(still_key.target_resolution, chosen_scale, min_scale);
+        let scale = 1.0;
         let overrides = RealtimeOverrides::for_tier(tier, has_secondary, has_denoise);
-        FramePlan { resolution, scale, samples, tier, overrides, moving: false }
+        FramePlan { scale, samples, tier, overrides, moving: false }
     }
 
     pub fn observe(
@@ -352,6 +345,7 @@ impl Controller {
         still_key: StillKey,
         budget: FrameBudget,
         plan: &FramePlan,
+        delivered: Option<&vork_scene::Render>,
         frame_ms: f64,
         shaders_pending: usize,
         shaders_pending_before: usize,
@@ -400,15 +394,20 @@ impl Controller {
             }
         }
 
-        let target_resolution = still_key.target_resolution;
+        // Without a rendered world the request is the only known film.
+        let (target_resolution, resolution) = delivered.map_or_else(
+            || (still_key.target_resolution, scaled_resolution(still_key.target_resolution, plan.scale, min_scale).0),
+            |render| (render.camera_film(), render.resolution),
+        );
+        let full_size = resolution == target_resolution;
         self.record_still(still_key, StillState {
             tier: plan.tier,
-            scale: plan.scale,
+            full_size,
             samples: plan.samples,
             frame_ms,
         });
 
-        let refined = plan.scale >= 0.999
+        let refined = full_size
             && plan.tier == RealtimeTier::Final
             && plan.samples >= target_samples
             && shaders_pending == 0
@@ -417,8 +416,8 @@ impl Controller {
         FrameBudgetReport {
             target_ms: budget.target_ms,
             frame_ms,
-            scale: plan.scale,
-            resolution: plan.resolution,
+            scale: if full_size { 1.0 } else { plan.scale },
+            resolution,
             target_resolution,
             tier: plan.tier,
             samples: plan.samples,
@@ -444,6 +443,15 @@ mod tests {
     }
 
     #[test]
+    fn pixel_floors_preserve_the_selected_rung() {
+        assert_eq!(scaled_resolution([16, 1920], 0.5, 0.25), ([16, 960], 0.5));
+        assert_eq!(scaled_resolution([1920, 16], 0.5, 0.25), ([960, 16], 0.5));
+        assert_eq!(scaled_resolution([16, 16], 0.5, 0.25), ([16, 16], 0.5));
+        assert_eq!(scaled_resolution([1920, 22], 0.25, 0.25), ([480, 16], 0.25));
+        assert_eq!(scaled_resolution([1920, 1088], 0.35, 0.35), ([672, 381], 0.35));
+    }
+
+    #[test]
     fn validation_enforces_positive_target_and_unit_floor() {
         assert!(FrameBudget { target_ms: 33.3, min_scale: None }.validate().is_ok());
         assert!(FrameBudget { target_ms: 16.6, min_scale: Some(0.25) }.validate().is_ok());
@@ -462,10 +470,10 @@ mod tests {
         // Frame 0 (first move): probes at 1.0x Direct, takes 97 ms (Car Chase M4-like).
         let k0 = key("0.0");
         let p0 = ctrl.plan(&k0, budget, 8, true, true, 0);
-        assert_eq!(p0.resolution, [1920, 1080]);
+        assert_eq!(p0.scale, 1.0);
         assert_eq!(p0.tier, RealtimeTier::Direct);
         assert_eq!(p0.samples, 1);
-        let r0 = ctrl.observe(k0, budget, &p0, 97.0, 0, 0, 8, true);
+        let r0 = ctrl.observe(k0, budget, &p0, None, 97.0, 0, 0, 8, true);
         assert!(!r0.refined);
         assert_eq!(r0.resolution, [1920, 1080]);
 
@@ -473,15 +481,13 @@ mod tests {
         let k1 = key("0.0416");
         let p1 = ctrl.plan(&k1, budget, 8, true, true, 0);
         assert!(p1.scale <= 0.5 && p1.scale >= 0.25, "unexpected scale {}", p1.scale);
-        let locked_res = p1.resolution;
-        ctrl.observe(k1, budget, &p1, 18.0, 0, 0, 8, true);
+        let locked_res = ctrl.observe(k1, budget, &p1, None, 18.0, 0, 0, 8, true).resolution;
 
         // Frame 2..5: even though 18 ms is well under 33.3 ms, scale is HELD steady mid-movement!
         for i in 2..=5 {
             let ki = key(&format!("0.{i}"));
             let pi = ctrl.plan(&ki, budget, 8, true, true, 0);
-            assert_eq!(pi.resolution, locked_res, "must hold one size through a movement");
-            ctrl.observe(ki, budget, &pi, 18.0, 0, 0, 8, true);
+            assert_eq!(ctrl.observe(ki, budget, &pi, None, 18.0, 0, 0, 8, true).resolution, locked_res, "must hold one size through a movement");
         }
     }
 
@@ -493,25 +499,25 @@ mod tests {
         // Move frame 0 (over budget -> locks 0.5x), move frame 1 (renders at 0.5x).
         let k0 = key("0.0");
         let p0 = ctrl.plan(&k0, budget, 8, true, true, 0);
-        ctrl.observe(k0, budget, &p0, 80.0, 0, 0, 8, true);
+        ctrl.observe(k0, budget, &p0, None, 80.0, 0, 0, 8, true);
         let k1 = key("1.0");
         let p1 = ctrl.plan(&k1, budget, 8, true, true, 0);
         assert!(p1.scale < 1.0);
-        ctrl.observe(k1.clone(), budget, &p1, 20.0, 0, 0, 8, true);
+        ctrl.observe(k1.clone(), budget, &p1, None, 20.0, 0, 0, 8, true);
 
         // Stop on k1 -> Step 1: full resolution direct.
         let s1 = ctrl.plan(&k1, budget, 8, true, true, 0);
         assert!(!s1.moving);
-        assert_eq!(s1.resolution, [1920, 1080]);
+        assert_eq!(s1.scale, 1.0);
         assert_eq!(s1.tier, RealtimeTier::Direct);
-        let r1 = ctrl.observe(k1.clone(), budget, &s1, 45.0, 0, 0, 8, true);
+        let r1 = ctrl.observe(k1.clone(), budget, &s1, None, 45.0, 0, 0, 8, true);
         assert!(!r1.refined);
 
         // Step 2: full resolution indirect (GI/reflections on, OIDN off).
         let s2 = ctrl.plan(&k1, budget, 8, true, true, 0);
         assert_eq!(s2.tier, RealtimeTier::Indirect);
         assert!(!s2.overrides.skip_indirect && !s2.overrides.skip_reflections && s2.overrides.skip_denoise);
-        let r2 = ctrl.observe(k1.clone(), budget, &s2, 55.0, 0, 0, 8, true);
+        let r2 = ctrl.observe(k1.clone(), budget, &s2, None, 55.0, 0, 0, 8, true);
         assert!(!r2.refined);
 
         // Step 3: final full quality + OIDN -> refined: true!
@@ -519,7 +525,7 @@ mod tests {
         assert_eq!(s3.tier, RealtimeTier::Final);
         assert_eq!(s3.samples, 8);
         assert_eq!(s3.overrides, RealtimeOverrides::default());
-        let r3 = ctrl.observe(k1, budget, &s3, 180.0, 0, 0, 8, true);
+        let r3 = ctrl.observe(k1, budget, &s3, None, 180.0, 0, 0, 8, true);
         assert!(r3.refined);
         assert_eq!(r3.resolution, [1920, 1080]);
     }
@@ -536,19 +542,19 @@ mod tests {
             target_resolution: [1280, 720],
         };
         let p = ctrl.plan(&k, budget, 1, false, false, 2);
-        let r = ctrl.observe(k.clone(), budget, &p, 10.0, 2, 2, 1, true);
+        let r = ctrl.observe(k.clone(), budget, &p, None, 10.0, 2, 2, 1, true);
         assert!(!r.refined);
         assert_eq!(r.shaders_pending, 2);
 
         // Even if shaders finish mid-frame (pending_before=1, pending_after=0),
         // the frame may have used the fallback and must not report refined yet.
         let p_mid = ctrl.plan(&k, budget, 1, false, false, 1);
-        let r_mid = ctrl.observe(k.clone(), budget, &p_mid, 10.0, 0, 1, 1, true);
+        let r_mid = ctrl.observe(k.clone(), budget, &p_mid, None, 10.0, 0, 1, 1, true);
         assert!(!r_mid.refined);
         assert_eq!(r_mid.shaders_pending, 0);
 
         let p2 = ctrl.plan(&k, budget, 1, false, false, 0);
-        let r2 = ctrl.observe(k, budget, &p2, 10.0, 0, 0, 1, true);
+        let r2 = ctrl.observe(k, budget, &p2, None, 10.0, 0, 0, 1, true);
         assert!(r2.refined);
         assert_eq!(r2.shaders_pending, 0);
     }
@@ -560,8 +566,8 @@ mod tests {
         for i in 0..8 {
             let ki = key(&format!("{i}"));
             let pi = ctrl.plan(&ki, budget, 8, true, true, 0);
-            assert!(pi.resolution[0] >= 480 && pi.resolution[1] >= 270, "violated 0.25 floor: {:?}", pi.resolution);
-            ctrl.observe(ki, budget, &pi, 100.0, 0, 0, 8, true);
+            let size = ctrl.observe(ki, budget, &pi, None, 100.0, 0, 0, 8, true).resolution;
+            assert!(size[0] >= 480 && size[1] >= 270, "violated 0.25 floor: {size:?}");
         }
     }
 
@@ -575,7 +581,7 @@ mod tests {
         assert_eq!(p0.tier, RealtimeTier::Final);
         assert_eq!(p0.scale, 1.0);
         assert_eq!(p0.samples, 1);
-        let r0 = ctrl.observe(k0.clone(), budget, &p0, 5.0, 0, 0, 8, true);
+        let r0 = ctrl.observe(k0.clone(), budget, &p0, None, 5.0, 0, 0, 8, true);
         assert_eq!(r0.samples, 1);
         assert_eq!(r0.target_samples, 8);
         assert!(!r0.refined);
@@ -585,7 +591,7 @@ mod tests {
         assert_eq!(p1.tier, RealtimeTier::Final);
         assert_eq!(p1.scale, 1.0);
         assert_eq!(p1.samples, 2);
-        let r1 = ctrl.observe(k1.clone(), budget, &p1, 9.0, 0, 0, 8, true);
+        let r1 = ctrl.observe(k1.clone(), budget, &p1, None, 9.0, 0, 0, 8, true);
         assert_eq!(r1.samples, 2);
         assert_eq!(r1.target_samples, 8);
         assert!(!r1.refined);
@@ -595,7 +601,7 @@ mod tests {
         assert_eq!(s1.tier, RealtimeTier::Final);
         assert_eq!(s1.scale, 1.0);
         assert_eq!(s1.samples, 8);
-        let rs1 = ctrl.observe(k1, budget, &s1, 30.0, 0, 0, 8, true);
+        let rs1 = ctrl.observe(k1, budget, &s1, None, 30.0, 0, 0, 8, true);
         assert_eq!(rs1.samples, 8);
         assert_eq!(rs1.target_samples, 8);
         assert!(rs1.refined);
@@ -624,44 +630,44 @@ mod tests {
         let pa0 = ctrl.plan(&win_a, budget, 8, true, true, 0);
         assert!(pa0.moving);
         assert_eq!(pa0.tier, RealtimeTier::Direct);
-        let ra0 = ctrl.observe(win_a.clone(), budget, &pa0, 15.0, 0, 0, 8, true);
+        let ra0 = ctrl.observe(win_a.clone(), budget, &pa0, None, 15.0, 0, 0, 8, true);
         assert!(!ra0.refined);
 
         let pb0 = ctrl.plan(&win_b, budget, 8, true, true, 0);
         assert!(pb0.moving);
         assert_eq!(pb0.tier, RealtimeTier::Direct);
-        let rb0 = ctrl.observe(win_b.clone(), budget, &pb0, 15.0, 0, 0, 8, true);
+        let rb0 = ctrl.observe(win_b.clone(), budget, &pb0, None, 15.0, 0, 0, 8, true);
         assert!(!rb0.refined);
 
         // Interleaving A then B must NOT reset either ladder: both advance to Indirect.
         let pa1 = ctrl.plan(&win_a, budget, 8, true, true, 0);
         assert!(!pa1.moving, "window A must stay stationary across interleaved window B");
         assert_eq!(pa1.tier, RealtimeTier::Indirect);
-        ctrl.observe(win_a.clone(), budget, &pa1, 40.0, 0, 0, 8, true);
+        ctrl.observe(win_a.clone(), budget, &pa1, None, 40.0, 0, 0, 8, true);
 
         let pb1 = ctrl.plan(&win_b, budget, 8, true, true, 0);
         assert!(!pb1.moving, "window B must stay stationary across interleaved window A");
         assert_eq!(pb1.tier, RealtimeTier::Indirect);
-        ctrl.observe(win_b.clone(), budget, &pb1, 35.0, 0, 0, 8, true);
+        ctrl.observe(win_b.clone(), budget, &pb1, None, 35.0, 0, 0, 8, true);
 
         // Next interleaved pass reaches Final + refined: true for both windows.
         let pa2 = ctrl.plan(&win_a, budget, 8, true, true, 0);
         assert!(!pa2.moving);
         assert_eq!(pa2.tier, RealtimeTier::Final);
         assert_eq!(pa2.samples, 8);
-        assert!(ctrl.observe(win_a.clone(), budget, &pa2, 120.0, 0, 0, 8, true).refined);
+        assert!(ctrl.observe(win_a.clone(), budget, &pa2, None, 120.0, 0, 0, 8, true).refined);
 
         let pb2 = ctrl.plan(&win_b, budget, 8, true, true, 0);
         assert!(!pb2.moving);
         assert_eq!(pb2.tier, RealtimeTier::Final);
         assert_eq!(pb2.samples, 8);
-        assert!(ctrl.observe(win_b.clone(), budget, &pb2, 100.0, 0, 0, 8, true).refined);
+        assert!(ctrl.observe(win_b.clone(), budget, &pb2, None, 100.0, 0, 0, 8, true).refined);
 
         // Eviction beyond STILL_LRU_CAPACITY resets the oldest entry cleanly.
         for i in 0..STILL_LRU_CAPACITY {
             let extra = key(&format!("extra-{i}"));
             let pe = ctrl.plan(&extra, budget, 8, true, true, 0);
-            ctrl.observe(extra, budget, &pe, 15.0, 0, 0, 8, true);
+            ctrl.observe(extra, budget, &pe, None, 15.0, 0, 0, 8, true);
         }
         assert!(ctrl.plan(&win_a, budget, 8, true, true, 0).moving);
     }

@@ -245,6 +245,7 @@ void processPair(float tickDuration, uint tick, uint pair, Inputs inputs) {
             }
         }
     }
+    uint onsetMask = 0;
     float friction = sqrt(friction_load(a)) * sqrt(friction_load(b));
     for (uint k = 0; k < contact_count_load(pair); ++k) {
         uint slot = 4 * pair + k;
@@ -267,7 +268,7 @@ void processPair(float tickDuration, uint tick, uint pair, Inputs inputs) {
                 previous_velocity_load(b)+cross(previous_angular_velocity_load(b),pb-pairCentre(pose,b));
             incident=-dot(n,vb-va);
         }
-        if (closing>0. && incident>0. && latched==0) impact_onset_store(pair,1);
+        bool pointOnset = closing > 0. && incident > 0. && latched == 0;
         if (initialContact && incident<=0.) impact_latch_store(pair,1);
         // Continuous restitution ramp from zero at restitutionThreshold; remove
         // the symplectic-Euler gravity phase shift across the sub-tick horizon
@@ -289,6 +290,10 @@ void processPair(float tickDuration, uint tick, uint pair, Inputs inputs) {
         if (bounce > 0.) physical = max(physical, bounce);
         float2 speeds = float2(physical, target);
         if (refine) speeds = min(float2(0.), speeds);
+        // Bit zero signals the pair event. Higher bits identify points with
+        // a restitution target before the push pass repurposes target_speed.
+        if (pointOnset) onsetMask |= 1u;
+        if (speeds.x > 0.) onsetMask |= 2u << k;
         impact_impulse_store(slot, float4(0.));
         target_speed_store(slot, speeds);
         // A prescribed body has infinite mass: its row always demands its full
@@ -316,6 +321,7 @@ void processPair(float tickDuration, uint tick, uint pair, Inputs inputs) {
         normal_impulse_store(slot, normalImpulse);
         tangent_impulse_store(slot, tangent);
     }
+    if ((onsetMask & 1u) != 0) impact_onset_store(pair, onsetMask);
 }
 
 void compute(ComputeContext ctx, Inputs inputs) {

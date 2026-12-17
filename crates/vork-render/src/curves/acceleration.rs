@@ -15,7 +15,6 @@ pub(crate) struct CurveAcceleration {
     boxes: Option<(wgpu::Buffer, wgpu::BlasAabbGeometrySizeDescriptor)>,
 }
 
-const INACTIVE_BOX: [f32; 6] = [f32::NAN, 0.0, 0.0, 0.0, 0.0, 0.0];
 const POSED_SLOTS_PER_SPAN: u32 = super::span::MAX_CONES_PER_SEGMENT + 1;
 
 fn evaluate(p: &[[f32; 4]; 4], t: f32) -> [f32; 4] {
@@ -43,7 +42,9 @@ fn pack_cone_vertex(point: [f32; 4], capped: bool) -> [u32; 4] {
 ///   `[4..meta_word_offset]`: `float4` shared vertices `(x, y, z, radius | cap_sign_bit)`
 ///   `[meta_word_offset..]`: per-primitive cold metadata `[span_id, (step << 4) | count]`
 /// Each active primitive `p` spans `(verts[p], verts[p + 1])`; strand breaks emit
-/// one inactive `NaN` AABB so adjacent strands share no endpoints.
+/// one zero-count slot so adjacent strands share no endpoints. Keep its
+/// bounds finite and local. With NaN bounds lavapipe drops later cones,
+/// while shader indexing still includes the intervening slots.
 fn lower_cones(geometry: &BezierGeometry) -> Result<(Vec<u32>, Vec<[f32; 6]>)> {
     let mut verts: Vec<[u32; 4]> = Vec::new();
     let mut meta: Vec<[u32; 2]> = Vec::new();
@@ -58,7 +59,8 @@ fn lower_cones(geometry: &BezierGeometry) -> Result<(Vec<u32>, Vec<[f32; 6]>)> {
         let continuous = !root && last_end == Some(p[0]);
         if !continuous {
             if !verts.is_empty() {
-                boxes.push(INACTIVE_BOX);
+                let [x, y, z, _] = p[0];
+                boxes.push([x, y, z, x, y, z]);
                 meta.push([0, 0]);
             }
             verts.push(pack_cone_vertex(p[0], root));
@@ -131,21 +133,8 @@ impl CurveAcceleration {
             bytemuck::cast_slice(&geometry.controls),
             BufferUsages::STORAGE | BufferUsages::COPY_DST | BufferUsages::COPY_SRC | input,
         );
-        // A native refit can reuse only immutable index topology. The generic
-        // chunked upload adds COPY_DST, so initialize this small table mapped.
-        let indices: &[u8] = bytemuck::cast_slice(&geometry.segments);
-        let segments = crate::gpu_memory::buffer_init_with(
-            d,
-            "curve span indices",
-            indices.len(),
-            if native {
-                BufferUsages::BLAS_INPUT
-            } else {
-                BufferUsages::STORAGE
-            },
-            usize::MAX,
-            |start, view| crate::gpu_memory::copy_init_chunk(indices, start, view),
-        );
+        let segments = init(d, "curve span indices", bytemuck::cast_slice(&geometry.segments),
+            if native { BufferUsages::BLAS_INPUT } else { BufferUsages::STORAGE });
         // Key and strand are authored identities. The other three values avoid
         // searching for strand endpoints while reconstructing each ray hit.
         let mut spans = Vec::with_capacity(geometry.segments.len());
@@ -266,8 +255,7 @@ impl CurveAcceleration {
     }
 }
 
-/// A frame slot owns its posed controls, cone buffers and BLAS. Fixed primitive
-/// addresses permit refit while the active cone count follows the current bend.
+/// A frame slot owns its posed controls, cone buffers and BLAS.
 pub(crate) struct PosedCurves {
     pub blas: wgpu::Blas,
     pub cones: Option<wgpu::Buffer>,
@@ -372,7 +360,7 @@ impl PosedCurves {
             &wgpu::CreateBlasDescriptor {
                 label: Some("posed curve acceleration"),
                 flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE,
-                update_mode: wgpu::AccelerationStructureUpdateMode::PreferUpdate,
+                update_mode: wgpu::AccelerationStructureUpdateMode::Build,
             },
             size,
         );
@@ -438,9 +426,11 @@ mod tests {
         let geometry = BezierGeometry::new(&points, &[3, 2], true).map_err(anyhow::Error::msg)?;
         let (words, boxes) = lower_cones(&geometry)?;
         let meta_offset = words[0] as usize;
-        // Strand 0: 3 shared vertices (2 cones) + 1 NaN spacer; Strand 1: 2 vertices (1 cone).
+        // Strand 0: 3 shared vertices (2 cones) + 1 empty spacer; Strand 1: 2 vertices (1 cone).
         assert_eq!(boxes.len(), 4);
-        assert!(boxes[2][0].is_nan(), "strand break must emit an inactive NaN AABB");
+        assert!(boxes[2].iter().all(|v| v.is_finite()));
+        assert_eq!(&boxes[2][..3], &boxes[2][3..]);
+        assert_eq!(words[meta_offset + 5], 0, "a strand break cannot intersect");
         assert!(boxes[0][0].is_finite() && boxes[1][0].is_finite() && boxes[3][0].is_finite());
         assert_eq!(meta_offset, 4 + 5 * 4);
         let vert_w = |v: usize| words[4 + v * 4 + 3];

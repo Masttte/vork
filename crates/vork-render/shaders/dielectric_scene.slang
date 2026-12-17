@@ -466,7 +466,8 @@ bool dielectric_candidate<G:IHitGeometry>(G g,RaytracingAccelerationStructure sc
             let primitive=query.CandidatePrimitiveIndex();
             candidate=RayIntersection(instance,query.CandidateInstanceID(),primitive,float2(-1.,0.));
             let pose=point_pose<G>(g,record,primitive);
-            return intersect_point_sphere(pose.xyz,pose.w,query.CandidateObjectRayOrigin(),query.CandidateObjectRayDirection(),
+            let object_ray=candidate_object_ray(query);
+            return intersect_point_sphere(pose.xyz,pose.w,object_ray.origin,object_ray.direction,
                 ray.TMin,ray.TMax,distance);
         }
     }

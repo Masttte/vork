@@ -5,7 +5,7 @@ use spirv::Op;
 mod induction;
 use std::collections::{HashMap, HashSet};
 
-fn qualify_raygen(module: &[u8], digest: &str, entry: &str, program: Option<&str>) -> Result<()> {
+fn qualify_raygen(module: &[u8], digest: &str, entry: &str, program: Option<&str>, qualification: super::RaygenQualification) -> Result<()> {
     use std::io::Write;
     use std::process::{Command, Stdio};
 
@@ -21,6 +21,10 @@ fn qualify_raygen(module: &[u8], digest: &str, entry: &str, program: Option<&str
             fields.next() == Some(digest) && fields.next() == Some(entry)
                 && fields.next().is_some_and(|id| id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()))
         }) {
+            return Ok(());
+        }
+        if qualification == super::RaygenQualification::ReportMissing {
+            crate::progress::line(format!("warning: V710/RADV qualification is unavailable for {} (entry {entry}, module BLAKE3 {digest})", program.unwrap_or(entry)));
             return Ok(());
         }
         anyhow::bail!("no receipt runner configured");
@@ -410,7 +414,7 @@ impl Graph {
         Ok(checked)
     }
 
-    pub(super) fn check(&self, module: &[u8], program: Option<&str>) -> Result<()> {
+    pub(super) fn check(&self, module: &[u8], program: Option<&str>, qualification: super::RaygenQualification) -> Result<()> {
         if !self
             .functions
             .values()
@@ -488,7 +492,7 @@ impl Graph {
                 count += direct.get(&id).copied().unwrap_or(0);
                 if count > RAYGEN_SITE_LIMIT {
                     let digest = blake3::hash(module).to_hex();
-                    qualify_raygen(module, digest.as_str(), name, program).with_context(|| format!(
+                    qualify_raygen(module, digest.as_str(), name, program, qualification).with_context(|| format!(
                         "raygen {name} (module BLAKE3 {digest}) is not qualified for V710/RADV: at least {count} sites exceed the {RAYGEN_SITE_LIMIT}-site screen"
                     ))?;
                     break;

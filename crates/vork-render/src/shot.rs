@@ -111,9 +111,9 @@ pub struct Shot {
     /// Per-frame realtime effect overrides selected by the session controller.
     #[doc(hidden)]
     pub realtime_overrides: crate::realtime::RealtimeOverrides,
-    /// True when this shot dynamically scales resolution under `frame_budget`.
+    /// Selected resolution rung for a downscaled preview under `frame_budget`.
     #[doc(hidden)]
-    pub dynamic_resize: bool,
+    pub preview_scale: Option<f64>,
     /// A kept-alive session's view camera, drawn instead of a scene camera.
     pub view: Option<View>,
     /// Rewrites loaded content with resolved settings (and the scene file's directory)
@@ -362,7 +362,7 @@ impl Default for Shot {
             provisional: false,
             frame_budget: None,
             realtime_overrides: Default::default(),
-            dynamic_resize: false,
+            preview_scale: None,
             view: None,
             edit: None,
             document: None,
@@ -1205,7 +1205,7 @@ impl Shot {
             provisional,
             frame_budget,
             realtime_overrides,
-            dynamic_resize,
+            preview_scale,
             view,
             edit,
             #[cfg(test)]
@@ -1275,8 +1275,15 @@ impl Shot {
         let retained_canvas_files = decoded.as_ref().filter(|_| published_canvas && !audio_only && camera.is_none())
             .and_then(|input| input.admitted_files());
         let world_look = decoded.as_mut().and_then(|input| input.world_look.take()).filter(|_| !audio_only);
+        // Resolve the grid only after edits and delivery overrides establish
+        // the film. Cache the pair so a moving preview can replay the same Arc.
+        let sample_grid = |film| match (frame_budget, preview_scale) {
+            (Some(budget), Some(scale)) => crate::realtime::scaled_resolution(film, scale, budget.effective_min_scale()).0,
+            _ => film,
+        };
         let admitted = if let Some(look) = world_look.as_deref().and_then(Option::as_ref)
-            .filter(|look| look.call == call && look.scene.render.settings == settings)
+            .filter(|look| look.call == call && look.scene.render.settings == settings
+                && sample_grid(look.scene.render.camera_film()) == look.scene.render.resolution)
         {
             let (mut scene, files, notices) = look.replay()?;
             // The worker validated the selector against the same source revision.
@@ -1311,6 +1318,13 @@ impl Shot {
                     admit_picture(scene, &scene_path, &profile, settings, &overrides, resolution,
                         edit, validated, camera_validated, view.is_none(), identity, &opened)?
                 };
+                let film = scene.render.resolution;
+                let grid = sample_grid(film);
+                if grid != film {
+                    let render = Arc::make_mut(&mut scene).render_mut();
+                    render.preview_film = Some(film);
+                    render.resolution = grid;
+                }
                 if let Some(inputs) = &export_inputs {
                     let bytes = opened.files.export.as_ref().context("missing export snapshot")?;
                     let mut capture = || -> Result<()> {
@@ -1368,6 +1382,16 @@ impl Shot {
             }
         }
         let suppress_camera_cuts = selects_camera && has_camera_cuts(&scene);
+        let mut scene = scene;
+        if frame_budget.is_some() && install_view.is_none() && !scene.render.settings.integrator.is_path()
+            && let Some(camera) = crate::camera_program::budget_ray_camera(&scene, base,
+                &delivery_plan.frame_request(0, false), &opened, suppress_camera_cuts)?
+        {
+            let settings = &mut Arc::make_mut(&mut scene).render_mut().settings;
+            settings.use_primary_rays(&profile.blocks.secondary);
+            crate::warnings::approximated("budget_camera_rays", serde_json::json!({"camera": camera}),
+                format!("frame budget: using authored camera rays for {camera:?} without projective calibration"));
+        }
         let picture_identity = if let Some(inputs) = export_inputs.as_ref().filter(|_| !audio_only) {
             let proof = || export_identity::picture(&scene, base,
                 files.context("scene input enumeration is incomplete")?,
@@ -1656,7 +1680,7 @@ impl Shot {
                                     if let Some(view_update) = view_update
                                         && key == plan.delivery && (!plan.requires_pinned || installed.pinned_variants)
                                         && installed.select_camera(camera, diagnostic)
-                                        && installed.resize_view(&renderer, &scene, dynamic_resize)?
+                                        && installed.resize_view(&renderer, &scene, frame_budget.is_some())?
                                         && match view_update {
                                             Some((view, index)) => installed.set_view(view, index, &renderer.uploads)?,
                                             None => true,
@@ -2832,7 +2856,7 @@ fn write_picture_timings(run: &crate::output_run::OutputRun, out: &[PathBuf], ch
     Ok(())
 }
 
-fn small_path_clip([width, height]: [u32; 2], frames: usize, samples: u32) -> bool {
+pub(crate) fn small_path_clip([width, height]: [u32; 2], frames: usize, samples: u32) -> bool {
     const MAX_PRIMARY_SAMPLES: u128 = 4 * 1024 * 1024;
     u128::from(width) * u128::from(height) * u128::from(samples) <= MAX_PRIMARY_SAMPLES / frames.max(1) as u128
 }
@@ -3005,7 +3029,7 @@ pub(crate) fn install_plan(renderer: &Renderer, scene: &vork_scene::Scene,
     } })
 }
 
-fn has_camera_cuts(scene: &Scene) -> bool {
+pub(crate) fn has_camera_cuts(scene: &Scene) -> bool {
     scene.animation.iter().flat_map(|layer| layer.tracks.iter().flatten())
         .any(|track| track.path == ["render", "camera"])
 }

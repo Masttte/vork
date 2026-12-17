@@ -406,6 +406,24 @@ pub(crate) fn gpu_headroom(device: &wgpu::Device) -> Option<u64> {
     gpu_usage_headroom(device).map(|(_, free)| free)
 }
 
+/// Separate pages can occupy different heaps. Metal's recommended working
+/// set is advisory, so only enforce an explicit worker quota there.
+/// Previous session slots may retire before allocation. Only absolute
+/// capacity can rule out a future frame at install time.
+pub(crate) fn aggregate_buffer_capacity(device: &wgpu::Device) -> u64 {
+    let limit = wgpu::hal::worker_memory::limit().unwrap_or(u64::MAX);
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    if let Some(hal) = unsafe { device.as_hal::<wgpu::hal::api::Vulkan>() } {
+        let properties = unsafe {
+            hal.shared_instance().raw_instance()
+                .get_physical_device_memory_properties(hal.raw_physical_device())
+        };
+        let capacity = crate::fallback_memory(&properties);
+        if capacity != 0 { return capacity.min(limit); }
+    }
+    limit
+}
+
 /// Upper bound for a buffer upload. Growth headroom excludes reusable space
 /// in existing blocks and memory that allocation pressure can reclaim.
 pub(crate) fn buffer_room(device: &wgpu::Device, capacity: u64, needed: u64) -> u64 {

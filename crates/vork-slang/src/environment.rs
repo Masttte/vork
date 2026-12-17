@@ -75,7 +75,7 @@ mod tests {
     #[test]
     #[ignore = "requires pinned Slang"]
     fn compiled_environment_constants_preserve_procedural_dependencies() -> Result<()> {
-        let abi=Abi {aov_count:0,context:Abi::spec_context(),closure:openpbr_fields()};
+        let abi=Abi::openpbr(0);
         let compiler=Compiler::discover();
         for (source,uniform_images,expected) in [
             (module_source("std/environment_image").unwrap(),true,true),

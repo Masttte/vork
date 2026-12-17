@@ -7,6 +7,18 @@ public struct LightTreeNode {
     public uint4 links;
     public uint4 source;
 };
+public bool lamp_bounds_hit(float3 origin,float3 inverse,bool3 parallel,float3 lower,float3 upper,float maximum) {
+    if(any(parallel & ((origin<lower) | (origin>upper)))) return false;
+    let a=(lower-origin)*inverse;
+    let b=(upper-origin)*inverse;
+    let near=select(parallel,float3(0.),min(a,b));
+    let far=select(parallel,float3(maximum),max(a,b));
+    // Subtraction, reciprocal and multiplication round independently.
+    // Expand the interval before comparing it with the segment limit.
+    let enter=max(max(near.x,near.y),max(near.z,0.));
+    let leave=min(min(far.x,far.y),far.z);
+    return enter*(1.-REG_FP32_GAMMA7)<=min(leave*(1.+REG_FP32_GAMMA7),maximum);
+}
 public struct LightTreePick {
     public uint kind;
     public uint identity;

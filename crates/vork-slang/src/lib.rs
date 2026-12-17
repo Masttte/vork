@@ -18,6 +18,8 @@ mod image_native;
 mod identity;
 mod filesystem;
 mod inproc;
+#[doc(hidden)]
+pub use inproc::{CompilerBatch, CompilerScope};
 mod stdlib_cache;
 #[doc(hidden)]
 pub mod host_memory;
@@ -150,6 +152,7 @@ pub use vork_scene::libraries::{modules as library_modules, module_source};
 /// Kernel-internal Slang modules: imported by bundled programs and kernel shaders,
 /// not part of any public library.
 pub const KERNEL_MODULES: &[(&str, &str)] = &[
+    ("vork_coordinates", include_str!("vork_coordinates.slang")),
     ("vork_sampling", include_str!("vork_sampling.slang")),
     ("vork_procedurals", include_str!("vork_procedurals.slang")),
 ];
@@ -323,7 +326,7 @@ impl Type {
 }
 
 /// One member of a kernel struct crossing the boundary.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Field {
     pub name: String,
     pub ty: Type,
@@ -370,15 +373,49 @@ impl Field {
 
 /// Kernel structs visible to programs. Their WGSL twins (same member names and
 /// types) are defined by the scene shader; values cross as packed vec4 arrays.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Abi {
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AbiLayout {
     /// Number of AOV slots in the generated shader context.
     pub aov_count: usize,
     pub context: Vec<Field>,
     pub closure: Vec<Field>,
 }
 
+/// The layout is immutable. Clones share its generated identity, while
+/// deserialization and layout changes always start with a fresh cache.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Abi {
+    layout: AbiLayout,
+    #[serde(skip)]
+    identity: std::sync::Arc<std::sync::OnceLock<Result<String, String>>>,
+}
+
+impl std::ops::Deref for Abi {
+    type Target = AbiLayout;
+    fn deref(&self) -> &Self::Target { &self.layout }
+}
+
+impl PartialEq for Abi {
+    fn eq(&self, other: &Self) -> bool { self.layout == other.layout }
+}
+impl Eq for Abi {}
+
 impl Abi {
+    pub fn new(aov_count: usize, context: Vec<Field>, closure: Vec<Field>) -> Self {
+        Self { layout: AbiLayout { aov_count, context, closure }, identity: Default::default() }
+    }
+
+    pub fn openpbr(aov_count: usize) -> Self {
+        Self::new(aov_count, Self::spec_context(), openpbr_fields())
+    }
+
+    pub fn with_aov_count(&self, count: usize) -> Self {
+        if self.aov_count == count { return self.clone(); }
+        Self::new(count, self.context.clone(), self.closure.clone())
+    }
+
+
     /// api-v2-spec §2 ShadingContext (`attr<T>()` is resolved at install, not here).
     pub fn spec_context() -> Vec<Field> {
         let v3 = Type::Vector(3);
@@ -445,10 +482,16 @@ impl Abi {
         s
     }
     /// Full compiler/kernel identity, shared by surface and medium artifact keys.
-    pub fn cache_identity(&self) -> Result<String> {
-        Ok(format!(
+    pub fn cache_identity(&self) -> Result<&str> {
+        self.identity.get_or_init(|| self.build_identity().map_err(|e| e.to_string()))
+            .as_deref().map_err(|error| anyhow::anyhow!("{error}"))
+    }
+
+    fn build_identity(&self) -> Result<String> {
+        let fields = serde_json::to_string(self)?;
+        let identity = format!(
             "{VERSION}\n{ABI_VERSION}\n{INITIALIZATION}\n{}\n{}",
-            serde_json::to_string(self)?,
+            fields,
             self.module()
                 + &openpbr::with_layer_effects(&self.module(), &self.closure)
                 + &openpbr::with_replay(&self.module(), &self.closure)
@@ -458,7 +501,8 @@ impl Abi {
                     .collect::<String>()
                 + include_str!("trace_types.slang")
                 + &renderer_registry::generate(true)
-        ))
+        );
+        Ok(identity)
     }
     /// The `vork` Slang module every program and library imports.
     pub fn module(&self) -> String {
@@ -477,7 +521,7 @@ impl Abi {
     /// passes: images and input words read the scene material table directly.
     pub fn native_module(&self) -> String {
         let module = self.module_with(
-            "import material;\nimport frame;\n#ifdef VORK_CAMERA_ENVIRONMENT\ninternal extern float4 camera_environment_image(uint address,float2 uv);\n#endif\n",
+            "import material;\nimport frame;\nimport vork_coordinates;\n#ifdef VORK_CAMERA_ENVIRONMENT\ninternal extern float4 camera_environment_image(uint address,float2 uv);\n#endif\n",
             true,
             &format!("if (slot == {NO_IMAGE}u) {{ return float4(1.); }}\n#ifdef VORK_CAMERA_ENVIRONMENT\n    if ((slot & 0x80000000u) != 0u) return camera_environment_image(slot & 0x7fffffffu, uv);\n#endif\n    return material_image(slot, uv, ddx, ddy);"),
             "return material_words[index];",
@@ -490,7 +534,7 @@ impl Abi {
     /// callables: evaluates `surface(ctx, inputs)` once without replay loops.
     pub fn pick_native_module(&self) -> String {
         let module = self.module_with(
-            "import material;\nimport frame;\n#ifdef VORK_CAMERA_ENVIRONMENT\ninternal extern float4 camera_environment_image(uint address,float2 uv);\n#endif\n",
+            "import material;\nimport frame;\nimport vork_coordinates;\n#ifdef VORK_CAMERA_ENVIRONMENT\ninternal extern float4 camera_environment_image(uint address,float2 uv);\n#endif\n",
             true,
             &format!("if (slot == {NO_IMAGE}u) {{ return float4(1.); }}\n#ifdef VORK_CAMERA_ENVIRONMENT\n    if ((slot & 0x80000000u) != 0u) return camera_environment_image(slot & 0x7fffffffu, uv);\n#endif\n    return material_image(slot, uv, ddx, ddy);"),
             "return material_words[index];",
@@ -503,7 +547,7 @@ impl Abi {
     /// coat, fuzz, or hair: sums weighted leaf emission in one surface() pass.
     pub fn emission_native_module(&self) -> String {
         let module = self.module_with(
-            "import material;\nimport frame;\n#ifdef VORK_CAMERA_ENVIRONMENT\ninternal extern float4 camera_environment_image(uint address,float2 uv);\n#endif\n",
+            "import material;\nimport frame;\nimport vork_coordinates;\n#ifdef VORK_CAMERA_ENVIRONMENT\ninternal extern float4 camera_environment_image(uint address,float2 uv);\n#endif\n",
             true,
             &format!("if (slot == {NO_IMAGE}u) {{ return float4(1.); }}\n#ifdef VORK_CAMERA_ENVIRONMENT\n    if ((slot & 0x80000000u) != 0u) return camera_environment_image(slot & 0x7fffffffu, uv);\n#endif\n    return material_image(slot, uv, ddx, ddy);"),
             "return material_words[index];",
@@ -978,6 +1022,8 @@ pub struct ProgramCapabilities {
     pub anisotropy: bool,
     #[serde(default)]
     pub zero_surface_metal: bool,
+    #[serde(default)]
+    pub zero_surface_specular_weight: bool,
     /// A simple surface always returns zero absorption depth.
     #[serde(default)]
     pub zero_surface_transmission_depth: bool,
@@ -1680,7 +1726,7 @@ impl Compiler {
             Some(reflection) => reflection,
             None => self.reflect_program(abi, source, origin)?,
         };
-        let abi = &Abi { aov_count: reflection.0.aov_count(), ..abi.clone() };
+        let abi = &abi.with_aov_count(reflection.0.aov_count());
         let reflection = Some(reflection);
         let mut ignored_stages = Vec::new();
         let mut is_hair = false;
@@ -1714,10 +1760,7 @@ impl Compiler {
             is_hair = capabilities.hair;
             let decode = self.surface_decode(inputs);
             let mut wrapper = if is_hair {
-                let hair_abi = Abi { aov_count: abi.aov_count,
-                    context: abi.context.clone(),
-                    closure: hair_fields(),
-                };
+                let hair_abi = Abi::new(abi.aov_count, abi.context.clone(), hair_fields());
                 hair_abi.wrapper(&decode, tag, false).replace(
                     "Closure c = surface(ctx, inputs);",
                     "Hair c = surface(ctx, inputs);",
@@ -1729,7 +1772,12 @@ impl Compiler {
             if capabilities.lobes && capabilities.blend_lobes.is_none() {
                 wrapper = checked_blend_wrapper(wrapper, capacity.get());
             }
-            if is_hair && capabilities.lit { ignored_stages.push("lit".into()); capabilities.lit=false; }
+            if is_hair && capabilities.lit {
+                ignored_stages.push("lit".into());
+                capabilities.lit = false;
+                // Reparse on demand with the effective hook flag, as on a receipt hit.
+                parsed_effect_probe = None;
+            }
             if declarations.contains("aov") { wrapper.push_str(&abi.aov_function("export", &decode, tag)); }
             if is_hair && capabilities.displacement { ignored_stages.push("displace".into()); capabilities.displacement=false; }
             if capabilities.displacement { wrapper.push_str(&abi.displacement_function("export", &decode, tag)); }
@@ -1747,7 +1795,7 @@ impl Compiler {
             wgsl.contains(&format!("fn {surface}(")),
             "Slang did not emit {surface}"
         );
-        let native_abi = if is_hair { Abi { aov_count: abi.aov_count, context: abi.context.clone(), closure: hair_fields() } } else { abi.clone() };
+        let native_abi = if is_hair { Abi::new(abi.aov_count, abi.context.clone(), hair_fields()) } else { abi.clone() };
         // Native closure programs share the ABI's projection code. Hair packs a
         // different record, so keep its own field layout at the return boundary.
         let projection = if is_hair { native_abi.closure_projection() } else { "    vork_pack_surface_closure(c, r);\n".to_owned() };
@@ -1777,13 +1825,15 @@ impl Compiler {
         let mut slang = program_text(source, origin) + &function;
         if has_aov { slang.push_str(&abi.aov_function("public", &decode, tag)); }
         if capabilities.displacement { slang.push_str(&abi.displacement_function("public", &decode, tag)); }
-        let resources = if capabilities.displacement { self.displacement_resources(abi, source, origin, &inputs)? } else {Vec::new()};
+        let (resources, pose_attributes) = if capabilities.displacement { self.displacement_resources(abi, source, origin, &inputs)? } else {Default::default()};
         let displacement_attributes: Vec<String>=resources.iter().filter(|name|inputs.fields.iter().any(|f|&f.name==*name && matches!(f.ty,Type::Attribute(..)))).cloned().collect();
         let displacement_images: Vec<String>=resources.iter().filter(|name|inputs.fields.iter().any(|f|&f.name==*name && f.ty==Type::Image)).cloned().collect();
         let displacement_inputs = if capabilities.displacement {
             let words = effects::displacement_words_in(&validated.0, &format!("vork_displace_{tag}_0_{tag}"))?;
-            inputs.fields.iter().filter(|f| words.as_ref().is_none_or(|words| words.iter()
-                .any(|&w| (f.offset..f.offset + f.ty.words()).contains(&(w as usize)))))
+            inputs.fields.iter().filter(|f| if matches!(f.ty, Type::Attribute(..)) {
+                pose_attributes.contains(&f.name)
+            } else { words.as_ref().is_none_or(|words| words.iter()
+                .any(|&w| (f.offset..f.offset + f.ty.words()).contains(&(w as usize)))) })
                 .map(|f| f.name.clone()).collect()
         } else { Vec::new() };
         let displacement_uses_normal=capabilities.displacement && effects::displacement_depends_on_in(&validated.0,&format!("vork_displace_{tag}_0_{tag}"),1)?;
@@ -1855,14 +1905,14 @@ impl Compiler {
         source: &str,
         origin: &Path,
         inputs: &InputLayout,
-    ) -> Result<Vec<String>> {
+    ) -> Result<(Vec<String>, Vec<String>)> {
         let fields: Vec<_> = inputs
             .fields
             .iter()
             .filter(|f| matches!(f.ty, Type::Attribute(..) | Type::Image))
             .collect();
         if fields.is_empty() {
-            return Ok(Vec::new());
+            return Ok(Default::default());
         }
         let work = Workspace::new()?;
         write_modules(&work, abi, source)?;
@@ -1889,13 +1939,10 @@ impl Compiler {
         }
         probe.push_str("vork_probe_result[0]=displace(vork_probe_context,i); }\n");
         let output = self.run(&work, &probe, &includes, false)?;
-        let reads = effects::displacement_reads(&output.wgsl, fields.len())?;
-        Ok(fields
-            .into_iter()
-            .enumerate()
-            .filter(|(i, _)| reads[*i])
-            .map(|(_, f)| f.name.clone())
-            .collect())
+        let (reads, possible) = effects::displacement_reads(&output.wgsl, fields.iter().map(|f| f.ty == Type::Image))?;
+        let names = |mask: Vec<bool>| fields.iter().zip(mask)
+            .filter_map(|(f, read)| read.then(|| f.name.clone())).collect();
+        Ok((names(reads), names(possible)))
     }
 
     /// Effect 4 is whether a declared `lit` stage's closure can reflect light.
@@ -1912,6 +1959,8 @@ impl Compiler {
         let base_weight = field("base_weight");
         let depth_slot = registry::EFFECT_SURFACE_TRANSMISSION_DEPTH;
         let depth = field("transmission_depth");
+        let specular_slot = registry::EFFECT_SURFACE_SPECULAR_WEIGHT;
+        let specular_weight = field("specular_weight");
         let metal_slot = registry::EFFECT_SURFACE_METAL;
         let coverage_slot = registry::EFFECT_SURFACE_OPACITY;
         let coverage = if abi.closure.iter().any(|f| f.name == "geometry_opacity") { "c.geometry_opacity" } else { "1." };
@@ -1932,13 +1981,13 @@ impl Compiler {
             "c.emission_color"
         } else { "float3(0.)" };
         format!("{}\nfloat3 vork_emission_rgb(Closure c) {{return {emission_rgb};}}\nfloat3 vork_emission_rgb(Blend s) {{return vork_blend_emitted(s);}}\nfloat3 vork_emission_rgb(Hair h) {{return float3(0.);}}\nfloat vork_emission_strength(Closure c) {{return {emission_strength};}}\nfloat vork_emission_strength(Blend s) {{return 1.;}}\nfloat vork_emission_strength(Hair h) {{return 0.;}}\nfloat vork_scattering_of(Closure c) {{return vork_closure_scattering(c);}}\nfloat vork_scattering_of(Blend s) {{return vork_blend_scattering(s);}}\nfloat vork_scattering_of(Hair h) {{return 1.;}}\nfloat vork_surface_base_weight(Closure c) {{return {base_weight};}} float vork_surface_base_weight(Blend b) {{return 1.;}} float vork_surface_base_weight(Hair h) {{return 0.;}}
-float vork_surface_depth(Closure c) {{return {depth};}} float vork_surface_depth(Blend b) {{return 1.;}} float vork_surface_depth(Hair h) {{return 1.;}}\nfloat vork_surface_metal(Closure c) {{return {metal};}} float vork_surface_metal(Blend b) {{return 1.;}} float vork_surface_metal(Hair h) {{return 1.;}}\nfloat vork_weighted_ior_of(Closure c) {{return vork_closure_weighted_ior(c);}}\nfloat vork_weighted_ior_of(Blend s) {{return vork_blend_weighted_ior(s);}}\nfloat vork_weighted_ior_of(Hair h) {{return 1.;}}\nfloat vork_emission_of(Closure c) {{return vork_closure_emission(c);}}\nfloat vork_emission_of(Blend s) {{return vork_blend_emission(s);}}\nfloat vork_emission_of(Hair h) {{return 0.;}}\nfloat vork_wavelength_of(Closure c) {{return vork_closure_wavelength(c);}}\nfloat vork_wavelength_of(Blend s) {{return vork_blend_wavelength(s);}}\nfloat vork_wavelength_of(Hair h) {{return {hair_wavelength};}}\nfloat3 vork_layers_of(Closure c) {{return float3({coat},{fuzz},{tint});}}\nfloat3 vork_layers_of(Blend s) {{return vork_blend_layers(s);}}\nfloat3 vork_layers_of(Hair h) {{return float3(0.);}}\nfloat4 vork_response_of(Closure c) {{return float4({anisotropy},{film},{dispersion},{coat_anisotropy});}}\nfloat4 vork_response_of(Blend s) {{return vork_blend_response(s);}}\nfloat4 vork_response_of(Hair h) {{return float4(0.);}}\nfloat vork_spatial_of(Closure c) {{return {spatial};}}\nfloat vork_spatial_of(Blend s) {{return vork_blend_effects(s).w;}}\nfloat vork_spatial_of(Hair h) {{return 0.;}}\nfloat vork_coverage(Closure c) {{return {coverage};}} float vork_coverage(Blend s) {{return vork_blend_coverage(s);}} float vork_coverage(Hair h) {{return 1.;}}\nfloat4 vork_effects_of(Closure c) {{ return float4({},{opacity},{},0.); }}\n\
+float vork_surface_depth(Closure c) {{return {depth};}} float vork_surface_depth(Blend b) {{return 1.;}} float vork_surface_depth(Hair h) {{return 1.;}}\nfloat vork_surface_specular(Closure c) {{return {specular_weight};}} float vork_surface_specular(Blend b) {{return 1.;}} float vork_surface_specular(Hair h) {{return 0.;}}\nfloat vork_surface_metal(Closure c) {{return {metal};}} float vork_surface_metal(Blend b) {{return 1.;}} float vork_surface_metal(Hair h) {{return 1.;}}\nfloat vork_weighted_ior_of(Closure c) {{return vork_closure_weighted_ior(c);}}\nfloat vork_weighted_ior_of(Blend s) {{return vork_blend_weighted_ior(s);}}\nfloat vork_weighted_ior_of(Hair h) {{return 1.;}}\nfloat vork_emission_of(Closure c) {{return vork_closure_emission(c);}}\nfloat vork_emission_of(Blend s) {{return vork_blend_emission(s);}}\nfloat vork_emission_of(Hair h) {{return 0.;}}\nfloat vork_wavelength_of(Closure c) {{return vork_closure_wavelength(c);}}\nfloat vork_wavelength_of(Blend s) {{return vork_blend_wavelength(s);}}\nfloat vork_wavelength_of(Hair h) {{return {hair_wavelength};}}\nfloat3 vork_layers_of(Closure c) {{return float3({coat},{fuzz},{tint});}}\nfloat3 vork_layers_of(Blend s) {{return vork_blend_layers(s);}}\nfloat3 vork_layers_of(Hair h) {{return float3(0.);}}\nfloat4 vork_response_of(Closure c) {{return float4({anisotropy},{film},{dispersion},{coat_anisotropy});}}\nfloat4 vork_response_of(Blend s) {{return vork_blend_response(s);}}\nfloat4 vork_response_of(Hair h) {{return float4(0.);}}\nfloat vork_spatial_of(Closure c) {{return {spatial};}}\nfloat vork_spatial_of(Blend s) {{return vork_blend_effects(s).w;}}\nfloat vork_spatial_of(Hair h) {{return 0.;}}\nfloat vork_coverage(Closure c) {{return {coverage};}} float vork_coverage(Blend s) {{return vork_blend_coverage(s);}} float vork_coverage(Hair h) {{return 1.;}}\nfloat4 vork_effects_of(Closure c) {{ return float4({},{opacity},{},0.); }}\n\
             float4 vork_effects_of(Blend s) {{ let e=vork_blend_effects(s); return float4(e.x,e.y,e.z,1.); }}\n\
             float4 vork_effects_of(Hair h) {{ return float4(0.); }}\n\
             float vork_count_of(Closure c) {{return 1.;}} float vork_count_of(Hair h) {{return 1.;}} float vork_count_of(Blend s) {{return float(vork_blend_count(s));}}\n\
             float vork_is_hair(Closure c) {{ return 0.; }} float vork_is_hair(Blend s) {{ return 0.; }} float vork_is_hair(Hair h) {{ return 1.; }}\n\
             float vork_physical_of(Closure c) {{ return 0.; }} float vork_physical_of(Blend s) {{ return 0.; }} float vork_physical_of(Hair h) {{ return h.scattering ? 1. : 0.; }}\n\
-            ConstantBuffer<ShadingContext> vork_context; ConstantBuffer<Lighting> vork_light; {effects_declaration} [shader(\"compute\")][numthreads(1,1,1)] void vork_entry() {{ uint base=0u;\n{decode} let vork_s=surface(vork_context,inputs); vork_effects[{base_weight_slot}]=vork_surface_base_weight(vork_s); vork_effects[{depth_slot}]=vork_surface_depth(vork_s); vork_effects[{metal_slot}]=vork_surface_metal(vork_s); vork_effects[{coverage_slot}]=vork_coverage(vork_s); vork_effects[{surface_scattering}]=vork_scattering_of(vork_s); vork_effects[{surface_weighted_ior}]=vork_weighted_ior_of(vork_s); vork_effects[{lit_weighted_ior}]=0.; let rgb=vork_emission_rgb(vork_s); vork_effects[{rgb_slot}]=rgb.x; vork_effects[{rgb_slot}+1u]=rgb.y; vork_effects[{rgb_slot}+2u]=rgb.z; vork_effects[{rgb_slot}+3u]=vork_emission_strength(vork_s); vork_effects[{emission_effect}]=vork_emission_of(vork_s); vork_effects[17]=vork_physical_of(vork_s); vork_effects[18]=vork_spatial_of(vork_s); let response=vork_response_of(vork_s); vork_effects[7]=response.x; vork_effects[8]=response.y; vork_effects[{surface_coat_anisotropy}]=response.w; vork_effects[{lit_coat_anisotropy}]=0.; vork_effects[{surface_wavelength}]=vork_wavelength_of(vork_s); vork_effects[{lit_wavelength}]=0.; vork_effects[{surface_dispersion}]=response.z; vork_effects[{lit_dispersion}]=0.; vork_effects[9]=0.;vork_effects[10]=0.; let ll=vork_layers_of(vork_s); vork_effects[11]=ll.x;vork_effects[12]=ll.y;vork_effects[13]=ll.z;vork_effects[14]=0.;vork_effects[15]=0.;vork_effects[16]=0.; let e=vork_effects_of(vork_s); vork_effects[0]=e.x;vork_effects[1]=e.y;vork_effects[2]=e.z;vork_effects[3]=e.w; vork_effects[5]=vork_is_hair(vork_s); vork_effects[6]=vork_count_of(vork_s); {lit_probe} }}",
+            ConstantBuffer<ShadingContext> vork_context; ConstantBuffer<Lighting> vork_light; {effects_declaration} [shader(\"compute\")][numthreads(1,1,1)] void vork_entry() {{ uint base=0u;\n{decode} let vork_s=surface(vork_context,inputs); vork_effects[{base_weight_slot}]=vork_surface_base_weight(vork_s); vork_effects[{depth_slot}]=vork_surface_depth(vork_s); vork_effects[{specular_slot}]=vork_surface_specular(vork_s); vork_effects[{metal_slot}]=vork_surface_metal(vork_s); vork_effects[{coverage_slot}]=vork_coverage(vork_s); vork_effects[{surface_scattering}]=vork_scattering_of(vork_s); vork_effects[{surface_weighted_ior}]=vork_weighted_ior_of(vork_s); vork_effects[{lit_weighted_ior}]=0.; let rgb=vork_emission_rgb(vork_s); vork_effects[{rgb_slot}]=rgb.x; vork_effects[{rgb_slot}+1u]=rgb.y; vork_effects[{rgb_slot}+2u]=rgb.z; vork_effects[{rgb_slot}+3u]=vork_emission_strength(vork_s); vork_effects[{emission_effect}]=vork_emission_of(vork_s); vork_effects[17]=vork_physical_of(vork_s); vork_effects[18]=vork_spatial_of(vork_s); let response=vork_response_of(vork_s); vork_effects[7]=response.x; vork_effects[8]=response.y; vork_effects[{surface_coat_anisotropy}]=response.w; vork_effects[{lit_coat_anisotropy}]=0.; vork_effects[{surface_wavelength}]=vork_wavelength_of(vork_s); vork_effects[{lit_wavelength}]=0.; vork_effects[{surface_dispersion}]=response.z; vork_effects[{lit_dispersion}]=0.; vork_effects[9]=0.;vork_effects[10]=0.; let ll=vork_layers_of(vork_s); vork_effects[11]=ll.x;vork_effects[12]=ll.y;vork_effects[13]=ll.z;vork_effects[14]=0.;vork_effects[15]=0.;vork_effects[16]=0.; let e=vork_effects_of(vork_s); vork_effects[0]=e.x;vork_effects[1]=e.y;vork_effects[2]=e.z;vork_effects[3]=e.w; vork_effects[5]=vork_is_hair(vork_s); vork_effects[6]=vork_count_of(vork_s); {lit_probe} }}",
             program_text(source,origin), field("subsurface_weight"), field("transmission_weight"), effects_declaration=filesystem::EFFECTS_DECLARATION, anisotropy=format!("({})+({})*({})",field("specular_roughness_anisotropy"),field("coat_weight"),field("coat_roughness_anisotropy")), coat_anisotropy=format!("({})*({})",field("coat_weight"),field("coat_roughness_anisotropy")), film=field("thin_film_weight"), dispersion=format!("({})*({})",field("transmission_weight"),field("transmission_dispersion_scale")), metal=field("base_metalness"), coat=field("coat_weight"), fuzz=field("fuzz_weight"), decode=self.surface_decode(inputs), emission_effect=registry::EFFECT_SURFACE_EMISSION,rgb_slot=registry::EFFECT_EMISSION_RGB,emission_strength=field("emission_luminance"))
     }
 
@@ -1983,11 +2032,7 @@ float vork_surface_depth(Closure c) {{return {depth};}} float vork_surface_depth
         let is_blend = false;
         let decode = self.surface_decode(inputs);
         let mut wrapper = if is_hair {
-            let hair_abi = Abi {
-                aov_count: abi.aov_count,
-                context: abi.context.clone(),
-                closure: hair_fields(),
-            };
+            let hair_abi = Abi::new(abi.aov_count, abi.context.clone(), hair_fields());
             hair_abi
                 .wrapper(&decode, tag, false)
                 .replace("Closure c = surface(ctx, inputs);", "Hair c = surface(ctx, inputs);")
@@ -2739,12 +2784,8 @@ mod ast_tests {
     #[test]
     #[ignore = "requires pinned Slang toolchain"]
     fn projected_coverage_eliminates_only_unobserved_texture_reads() -> Result<()> {
-        let abi = Abi {
-            aov_count: 0,
-            context: vec![Field::new("x", Type::Float, None)],
-            closure: vec![Field::new("geometry_opacity", Type::Float, None),
-                          Field::new("emission_luminance", Type::Float, None)],
-        };
+        let abi = Abi::new(0, vec![Field::new("x", Type::Float, None)], vec![Field::new("geometry_opacity", Type::Float, None),
+                          Field::new("emission_luminance", Type::Float, None)]);
         let wrapper = abi.surface_function("public", &InputLayout { fields: vec![], words: 0 }.slang_decode(), "test", false, "vork_pack_surface_closure(c, r);\n");
         let material = format!(r#"
             struct ShadingContext {{ float x; }};
@@ -2791,15 +2832,27 @@ mod ast_tests {
     }
 
     #[test]
+    fn abi_identity_is_shared_only_for_unchanged_layouts() -> Result<()> {
+        let abi = Abi::openpbr(0);
+        let other = abi.with_aov_count(1);
+        let key = abi.cache_identity()?;
+        assert_ne!(other.cache_identity()?, key);
+        assert!(std::ptr::eq(abi.clone().cache_identity()?, key));
+        assert_eq!(key, abi.build_identity()?);
+        assert_eq!(serde_json::to_string(&abi)?, serde_json::to_string(&abi.layout)?);
+        Ok(())
+    }
+
+    #[test]
     fn aov_abi_storage_and_cache_identity_follow_the_declared_count() -> Result<()> {
         let mut identities = std::collections::BTreeSet::new();
         for count in [0, 1, 3, 8, 32] {
-            let abi = Abi { aov_count: count, context: Abi::spec_context(), closure: openpbr_fields() };
+            let abi = Abi::openpbr(count);
             for module in [abi.module(), abi.native_module()] {
                 assert!(module.contains(&format!("float4 values[{}]", count.max(1))));
                 assert!(module.contains(&format!("target.slot<{count}u")));
             }
-            assert!(identities.insert(abi.cache_identity()?));
+            assert!(identities.insert(abi.cache_identity()?.to_owned()));
         }
         Ok(())
     }
@@ -2809,7 +2862,7 @@ mod ast_tests {
         let source = "var<private> renamed_37 : u32;
             @workgroup_size(1) @compute fn vork_entry() { renamed_37 = 0u; return; }
             fn vork_descriptor_identity_test_9() -> u32 { return renamed_37; }";
-        let abi = Abi { aov_count: 0, context: Abi::spec_context(), closure: openpbr_fields() };
+        let abi = Abi::openpbr(0);
         validate(&isolate(source, "test", false)?, &abi)?;
         let unrelated = source.replace("renamed_37 = 0u", "other_8 = 0u");
         let unrelated = format!("var<private> other_8: u32;\n{unrelated}");
@@ -3156,7 +3209,7 @@ mod ast_tests {
     #[ignore = "requires pinned Slang toolchain"]
     fn mesh_stage_discovery_handles_imported_medium_and_combined_surface() -> Result<()> {
         let compiler = Compiler::discover();
-        let abi = Abi { aov_count: 0, context: Abi::spec_context(), closure: openpbr_fields() };
+        let abi = Abi::openpbr(0);
         let root=std::env::temp_dir().join(format!("vork-medium-discovery-{}",std::process::id()));
         std::fs::create_dir_all(&root)?;
         std::fs::write(root.join("authored_medium.slang"),include_str!("../../vork-scene/tests/fixtures/medium.slang"))?;
@@ -3180,7 +3233,7 @@ mod ast_tests {
     #[test]
     #[ignore = "requires pinned Slang toolchain"]
     fn reused_native_source_refreshes_locations_without_changing_proofs() -> Result<()> {
-        let abi = Abi { aov_count: 0, context: Abi::spec_context(), closure: openpbr_fields() };
+        let abi = Abi::openpbr(0);
         let compiler = Compiler::discover();
         let source = "/*\n#line 1 \"<vork program wrapper>\"\n*/\nstruct Inputs {}; Closure surface(ShadingContext c, Inputs i) {return unlit(float3(1.));}";
         let mut program = compiler.compile_surface(&abi, source, Path::new("first.slang"), "relocate")?;
@@ -3207,7 +3260,7 @@ mod ast_tests {
     #[test]
     fn compiler_workspace_only_supplies_current_smoke_includes() -> Result<()> {
         let work = Workspace::new()?;
-        let abi = Abi { aov_count: 0, context: Abi::spec_context(), closure: openpbr_fields() };
+        let abi = Abi::openpbr(0);
         write_modules(&work, &abi, "")?;
         assert!(work.0.join("sim/smoke/grid.slang").is_file());
         assert!(!work.0.join("smoke").exists());
@@ -3216,7 +3269,7 @@ mod ast_tests {
 
     #[test]
     fn private_constant_tables_are_safe_but_writes_are_refused() -> Result<()> {
-        let abi = Abi { aov_count: 0, context: Abi::spec_context(), closure: openpbr_fields() };
+        let abi = Abi::openpbr(0);
         let table = "var<private> table: array<f32,2> = array<f32,2>(1.,2.);";
         validate(&format!("{table} fn lookup(i:u32)->f32 {{return table[i];}}"), &abi)?;
         for body in ["table[0]=3.;", "write();"] {
@@ -3229,7 +3282,7 @@ mod ast_tests {
     #[test]
     #[ignore = "requires pinned Slang toolchain"]
     fn static_const_array_compiles_with_dynamic_index() -> Result<()> {
-        let abi = Abi { aov_count: 0, context: Abi::spec_context(), closure: openpbr_fields() };
+        let abi = Abi::openpbr(0);
         Compiler::discover().compile_surface(&abi,
             "struct Inputs {}; static const float3 colors[2]={float3(1,0,0),float3(0,1,0)}; Closure surface(ShadingContext c, Inputs i) {return unlit(colors[uint(c.time)%2]);}",
             Path::new("author/palette.slang"), "palette")?;
@@ -3977,7 +4030,7 @@ Closure surface(ShadingContext ctx,Inputs p) {
     c.specular_roughness=filtered_ggx_roughness(.3,variance);
     return c;
 }"#;
-        let abi=Abi {aov_count:0,context:Abi::spec_context(),closure:openpbr_fields()};
+        let abi=Abi::openpbr(0);
         let program=Compiler::discover().compile_surface(&abi,source,Path::new("texture-test.slang"),"texturetest")?;
         assert!(program.inputs.fields.iter().any(|f|f.name=="image" && f.ty==Type::Image));
         Ok(())

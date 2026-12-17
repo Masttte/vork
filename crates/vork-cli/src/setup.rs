@@ -6,6 +6,7 @@ use crate::supervise::{self, JOURNAL, Operation};
 use vork_limits::{SETUP_STAGE_TIMEOUT, SETUP_SUPERVISOR_POLL};
 
 const WARMING: &str = "warming shaders";
+pub const ARCHIVE_WAIT: &str = "waiting for Metal archive setup";
 
 static CACHE_WARNING: std::sync::Once = std::sync::Once::new();
 
@@ -30,15 +31,6 @@ pub fn stage(name: &str) -> Result<()> {
 
 pub fn bounded(all: bool, skip_warmup: bool, verbose: bool, gpu: Option<vork_render::GpuSelection>, stages: &[u32]) -> Result<()> {
     let unbounded = all || vork_render::selected_gpu().context(vork_render::failure::FailureKind::Device)? == Some(vork_render::GpuSelection::Cpu);
-    // Metal verifies its published archive after both pipeline families finish.
-    // Hold the cache's setup lock from before seed admission through verification.
-    // Queue outside the worker so contention does not consume its stage budget.
-    #[cfg(target_os = "macos")]
-    let _archive_setup = if vork_render::disk_cache::disk_cache_enabled() {
-        Some(crate::setup_component::lock_install(&vork_render::disk_cache::cache_root().join("pipelines"))?)
-    } else {
-        None
-    };
     let journal = supervise::Journal::new()?;
     let mut command = journal.command()?;
     command.args(["setup", "--warmup-worker"]);
@@ -49,7 +41,10 @@ pub fn bounded(all: bool, skip_warmup: bool, verbose: bool, gpu: Option<vork_ren
     for mode in stages { command.args(["--path-stage", &mode.to_string()]); }
     let mut child = command.spawn().context("start setup checks")?;
     let defer_checks = !all && !skip_warmup && stages.is_empty();
-    let outcome = wait_bounded(&mut child, &journal.path().join("setup"), SETUP_STAGE_TIMEOUT, unbounded)?;
+    let limit = if unbounded { SetupLimit::RequiredChecks }
+        else if defer_checks { SetupLimit::Total }
+        else { SetupLimit::PerStage };
+    let outcome = wait_bounded(&mut child, &journal.path().join("setup"), SETUP_STAGE_TIMEOUT, limit)?;
     let (status, deadline) = match outcome {
         SetupOutcome::Exited(status) => (Some(status), None),
         SetupOutcome::Deadline(stage) => (None, Some(stage)),
@@ -85,7 +80,10 @@ pub fn bounded(all: bool, skip_warmup: bool, verbose: bool, gpu: Option<vork_ren
 #[derive(Debug)]
 enum SetupOutcome { Exited(ExitStatus), Deadline(String) }
 
-fn wait_bounded(child: &mut Child, path: &Path, budget: Duration, all: bool) -> Result<SetupOutcome> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SetupLimit { Total, PerStage, RequiredChecks }
+
+fn wait_bounded(child: &mut Child, path: &Path, budget: Duration, limit: SetupLimit) -> Result<SetupOutcome> {
     let mut start = Instant::now();
     let mut stage = "starting setup checks".to_owned();
     loop {
@@ -101,10 +99,10 @@ fn wait_bounded(child: &mut Child, path: &Path, budget: Duration, all: bool) -> 
             }
             if let Some(next) = next.filter(|next| *next != stage) {
                 stage = next;
-                start = Instant::now();
+                if limit != SetupLimit::Total { start = Instant::now(); }
             }
         }
-        if !(all && stage == WARMING) && start.elapsed() >= budget {
+        if !(limit == SetupLimit::RequiredChecks && matches!(stage.as_str(), WARMING | ARCHIVE_WAIT)) && start.elapsed() >= budget {
             if let Some(status) = stop_at_deadline(child).context("stop setup at its time limit")? {
                 return Ok(SetupOutcome::Exited(status));
             }
@@ -182,17 +180,41 @@ mod tests {
     }
 
     #[test]
+    fn entering_warmup_does_not_renew_the_personal_setup_budget() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let journal = root.path().join("setup");
+        std::fs::write(&journal, "setup: opening GPU\n")?;
+        let mut worker = Command::new("sh").args([
+            "-c", "sleep 0.7 && echo 'setup: warming shaders' >> \"$1\" && exec sleep 0.9", "sh",
+        ]).arg(&journal).spawn()?;
+        let result = wait_bounded(&mut worker, &journal, Duration::from_millis(1200), SetupLimit::Total)?;
+        assert!(matches!(result, SetupOutcome::Deadline(stage) if stage == WARMING));
+        Ok(())
+    }
+
+    #[test]
+    fn exhaustive_setup_waits_for_the_archive_lock() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("setup");
+        std::fs::write(&path, format!("setup: {ARCHIVE_WAIT}\n"))?;
+        let mut worker = Command::new("sh").args(["-c", "exec sleep 0.4"]).spawn()?;
+        let outcome = wait_bounded(&mut worker, &path, Duration::from_millis(5), SetupLimit::RequiredChecks)?;
+        assert!(matches!(outcome, SetupOutcome::Exited(status) if status.success()));
+        Ok(())
+    }
+
+    #[test]
     fn plain_setup_defers_at_any_stage() -> Result<()> {
         let path = std::env::temp_dir().join(format!("vork-setup-test-{}",std::process::id()));
-        for stage in ["checking FFmpeg", "opening GPU", "checking tools", WARMING] {
+        for stage in ["checking FFmpeg", "opening GPU", "checking tools", ARCHIVE_WAIT, WARMING] {
             std::fs::write(&path,format!("setup: {stage}\n"))?;
             let mut slow = Command::new("sh").args(["-c","exec sleep 30"]).spawn()?;
-            let result = wait_bounded(&mut slow,&path,Duration::from_millis(5),false);
+            let result = wait_bounded(&mut slow,&path,Duration::from_millis(5),SetupLimit::Total);
             assert!(matches!(result?, SetupOutcome::Deadline(actual) if actual == stage));
             assert!(slow.try_wait()?.is_some());
         }
         let mut failed = Command::new("sh").args(["-c","exit 7"]).spawn()?;
-        assert!(matches!(wait_bounded(&mut failed,&path,Duration::from_secs(5),false)?, SetupOutcome::Exited(status) if status.code() == Some(7)));
+        assert!(matches!(wait_bounded(&mut failed,&path,Duration::from_secs(5),SetupLimit::Total)?, SetupOutcome::Exited(status) if status.code() == Some(7)));
         std::fs::remove_file(path)?;
         Ok(())
     }

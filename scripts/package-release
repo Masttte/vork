@@ -16,7 +16,7 @@ from build_receipt import read_build_receipt
 from package_native import dependency_manifests, signed_dependencies, verify_native_executables
 from release_platforms import PLATFORMS, WINDOWS, archive_name, compact_name, sha256_file
 from shader_bundle import package_release_shaders, verify_archive_seeds
-from release_inventory import SLANG, OIDN, copy_selected
+from release_inventory import OIDN, copy_selected, copy_slang, verify_slang
 from release_payload import stage_archive_payload
 from runtime_platform import check_runtime_platform, macos_manifest
 from vdb_dist import stage_take_io
@@ -94,17 +94,6 @@ if a.usd:
 windows = a.platform == WINDOWS
 if windows and not (a.msvc_runtime and a.msvc_runtime.is_dir()):
     p.error('windows-x64 needs --msvc-runtime: OIDN imports the VC++ runtime, which ships app-local beside it')
-compiler = a.slang_toolchain / ('bin/slangc.exe' if windows else 'bin/slangc')
-if not compiler.is_file():
-    p.error(f'Slang toolchain missing compiler: {compiler}')
-# slangc prints its version on stderr.
-try:
-    version = subprocess.run([str(compiler), '-version'], capture_output=True, text=True, check=True).stderr.strip()
-except (OSError, subprocess.CalledProcessError) as error:
-    p.error(f'cannot run pinned Slang compiler {compiler}: {error}')
-pinned = json.loads((ROOT / 'dist/slang.json').read_text())['version']
-if version != pinned:
-    p.error(f'Slang {pinned} required, found {version}')
 for required in ['LICENSE', 'LICENSES', 'third-party-notices', 'bin', 'lib']:
     if not (a.slang_toolchain / required).exists():
         p.error(f'Slang toolchain missing {required}')
@@ -150,19 +139,20 @@ with tempfile.TemporaryDirectory(dir=a.output) as tmp:
         p.error('portable shaders are required: run scripts/prepare-shaders with this binary before packaging')
     package_release_shaders(a.binary.resolve(), shaders, stage / 'shaders')
     expected_seeds = {p.name: sha256_file(p) for p in (stage / 'shaders/pipeline-seeds').glob('*.vorkseed')}
-    for source, name, patterns in [(a.slang_toolchain, 'slang', SLANG[a.platform]), (a.oidn_toolchain, 'oidn', OIDN[a.platform])]:
-        try:
-            copy_selected(source, stage / name, patterns)
-        except ValueError as error:
-            p.error(str(error))
+    try:
+        copy_slang(a.slang_toolchain, stage / 'slang', a.platform)
+        copy_selected(a.oidn_toolchain, stage / 'oidn', OIDN[a.platform])
+    except (OSError, ValueError) as error:
+        p.error(str(error))
     if windows:
         # vork.exe and Slang are static-CRT; OIDN's DLLs import MSVCP140/VCRUNTIME140.
         # vork loads OIDN with LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, so its dependencies resolve here.
         for directory in (stage, stage / 'slang/bin', stage / 'oidn/bin'):
             ship_vc_runtime(directory, a.msvc_runtime)
     try:
+        verify_slang(stage, a.platform)
         check_runtime_platform((f for f in stage.rglob('*') if f.is_file()), a.platform)
-    except ValueError as error:
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
         p.error(str(error))
     try:
         stage_archive_payload(stage / ('vork.exe' if windows else 'vork'), ROOT, stage)

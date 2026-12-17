@@ -3,7 +3,7 @@
 //! each frame slot owns its TLAS and the BLAS of its deformed streams. The
 //! change tracker's object and skin uploads decide when they rebuild. Visibility
 //! queries share opaque static hierarchies; identity consumers retain primitives.
-//! Fixed-topology evaluated BLASes prefer validated native refits after their first build.
+//! Only skinning and morphs on a fixed rest mesh prefer native BLAS refits.
 use crate::*;
 
 const BUILD_FLAGS: wgpu::AccelerationStructureFlags =
@@ -2196,6 +2196,10 @@ pub(crate) struct FrameRays {
     placement_revision: u64,
     /// Changed object bytes since this slot's last full hierarchy build.
     motion_bytes: u64,
+    /// Per object, up to four distinct nonzero placement masks of its instances
+    /// in the scene and private walk hierarchies, one per byte (see `Presence`).
+    traced_masks: Vec<u32>,
+    walk_masks: Vec<u32>,
     /// Bound full hierarchy construction while shutter samples reuse this slot.
     rebuilt_exposure: bool,
     #[cfg(test)]
@@ -2216,6 +2220,7 @@ impl Rays {
     pub(crate) fn dynamic_shadow_bounds(&self)->bool {self.shadow_bounds.as_ref().is_some_and(|p|p.dynamic())}
 }
 impl FrameRays {
+    pub(crate) fn presence(&self) -> Presence<'_> { Presence { scene: &self.traced_masks, walk: &self.walk_masks } }
     pub(crate) fn begin_exposure(&mut self) { self.rebuilt_exposure = false; }
     pub(crate) fn invalidate_aborted(&mut self) {
         self.rebuilt_exposure = false;
@@ -2288,6 +2293,7 @@ impl FrameRays {
             update_mode: tlas_update,
         });
         let mut walk_tlas = None;
+        let (mut traced_masks, mut walk_masks) = (Vec::new(), Vec::new());
         let placement=(!installed.instances.is_empty()).then(|| {
                 let visibility_blas:std::collections::HashMap<_,_>=installed.visibility_groups.iter().map(|group|(group.slot,&group.blas)).collect();
                 let instances:Vec<_>=installed.instances.iter().enumerate().map(|(slot,&(draw,object))| {
@@ -2306,6 +2312,10 @@ impl FrameRays {
                     };
                     (object,gi_occluder,visibility,installed.shadow_solids[slot],blas.clone())
                 }).collect();
+                for &(object,_,visibility,..) in &instances { add_traced_mask(&mut traced_masks, object, visibility); }
+                for &(slot,_) in &installed.walk_slots { add_traced_mask(&mut walk_masks, instances[slot].0, instances[slot].2); }
+                traced_masks.shrink_to_fit();
+                walk_masks.shrink_to_fit();
                 let point_poses:Vec<_>=installed.instances.iter().zip(&installed.point_rows).map(|(&(draw,_),row)|row.map(|row| {
                     let shape=installed.points[draw].as_ref().unwrap();
                     if let Some(g)=deforms[draw].as_ref().filter(|g|g.point_domain.is_some()) {shape.pose(g.output.buffer.clone(),(g.output.offset/4) as u32+2+row*10,row)}
@@ -2330,7 +2340,7 @@ impl FrameRays {
                 crate::gpu_tlas::Placement::with_points(r,objects,&instances,&installed.placement_pipeline,&point_poses,&installed.instance_options)
             }).transpose()?;
         let shadow_bounds=installed.shadow_bounds.as_ref().map(|plan|crate::shadow_containment::Slot::new(r,plan,objects)).transpose()?;
-        Ok(Some(Self { shadow_bounds, tlas, walk_tlas, placement, topology_changed:false, emitter_geometry_changed:false, placement_revision:0, motion_bytes:0, rebuilt_exposure:false, #[cfg(test)] builds:0, #[cfg(test)] refits:0, #[cfg(test)] rebuilds:0, hit_buffers: Vec::new(), sphere_blas, deformed, emitter_weights:installed.emitter_weights.as_ref().map(|p|crate::emitter_weights::Slot::new(p,d)) }))
+        Ok(Some(Self { shadow_bounds, tlas, walk_tlas, placement, topology_changed:false, emitter_geometry_changed:false, placement_revision:0, motion_bytes:0, traced_masks, walk_masks, rebuilt_exposure:false, #[cfg(test)] builds:0, #[cfg(test)] refits:0, #[cfg(test)] rebuilds:0, hit_buffers: Vec::new(), sphere_blas, deformed, emitter_weights:installed.emitter_weights.as_ref().map(|p|crate::emitter_weights::Slot::new(p,d)) }))
     }
 
     /// Bind the frame's float emitter-weights buffer whenever the ray table has
@@ -2405,9 +2415,17 @@ pub(crate) fn encode(encoder: &mut wgpu::CommandEncoder, s: &InstalledScene, f: 
     let changed_bytes = f.changes.uploads.iter()
         .filter(|(buffer, ..)| buffer == &f.objects)
         .map(|(_, _, _, bytes)| *bytes).sum::<u64>();
-    let force_rebuild = rebuild_tlas(&mut rays.motion_bytes, changed_bytes,
+    let budget_rebuild = rebuild_tlas(&mut rays.motion_bytes, changed_bytes,
         f.objects.size(), first || deform_changed || placement_changed, !rays.rebuilt_exposure);
-    rays.rebuilt_exposure |= force_rebuild;
+    // An instance that appeared or vanished jumps between a placeholder point
+    // and its full extent. A refit keeps the old topology, so every ray
+    // crossing that instance's new bounds walks a degenerate subtree until the
+    // next full build; build that hierarchy now, even within an exposure.
+    // These extra builds leave the motion budget and exposure schedule, which
+    // both hierarchies share, as the budget alone left them.
+    let [scene_presence, walk_presence] = std::mem::take(&mut f.changes.presence_changed);
+    rays.rebuilt_exposure |= budget_rebuild;
+    let force_rebuild = budget_rebuild || scene_presence;
     let entries: Vec<_> = rays
         .deformed
         .iter()
@@ -2442,9 +2460,46 @@ pub(crate) fn encode(encoder: &mut wgpu::CommandEncoder, s: &InstalledScene, f: 
         #[cfg(test)] { if force_rebuild { rays.rebuilds += 1; } else { rays.refits += 1; } }
         encoder.build_acceleration_structures(entries.iter(), std::iter::empty());
         placement.encode(encoder,&rays.tlas, force_rebuild);
-        if let Some((local, placement)) = &rays.walk_tlas {placement.encode(encoder, local, force_rebuild);}
+        if let Some((local, placement)) = &rays.walk_tlas {placement.encode(encoder, local, budget_rebuild || walk_presence);}
     } else {
         encoder.build_acceleration_structures(entries.iter(), std::iter::once(&rays.tlas));
+    }
+}
+
+/// More distinct masks than fit: any change to the object's ray bits builds.
+/// Four distinct masks can never all be 255, so no real set packs to this.
+const ANY_TRACED_MASK: u32 = u32::MAX;
+
+/// Add one instance's placement mask to its object's packed distinct masks.
+fn add_traced_mask(table: &mut Vec<u32>, object: u32, visibility: u32) {
+    let (object, mask) = (object as usize, visibility & 255);
+    if table.len() <= object { table.resize(object + 1, 0); }
+    let packed = table[object];
+    if mask == 0 || packed == ANY_TRACED_MASK || packed.to_le_bytes().contains(&(mask as u8)) { return; }
+    table[object] = match packed.to_le_bytes().iter().position(|&byte| byte == 0) {
+        Some(slot) => packed | mask << (8 * slot),
+        None => ANY_TRACED_MASK,
+    };
+}
+
+/// Which hierarchies a sample's ray-flag change moves an instance into or out
+/// of. GPU placement keeps an instance when its object's flags meet its mask;
+/// unchanged ray bits cost no lookup. Point radii, singular transforms and
+/// computed live counts are GPU data and follow the publication policy.
+/// Accepted limit (#6742): an instance those GPU rules
+/// keep hidden (zero-scale rows, zero-width points, empty compute pools) can
+/// still request one unneeded full build when its visibility toggles. That
+/// costs one build on a rare sample; a missed build costs every frame of a shot.
+pub(crate) struct Presence<'a> { scene: &'a [u32], walk: &'a [u32] }
+impl Presence<'_> {
+    pub(crate) fn changed(&self, object: usize, previous: u32, flags: u32) -> [bool; 2] {
+        if (previous ^ flags) & 255 == 0 { return [false; 2]; }
+        let moved = |table: &[u32]| {
+            let packed = table.get(object).copied().unwrap_or(0);
+            packed == ANY_TRACED_MASK || packed.to_le_bytes().iter().filter(|&&mask| mask != 0)
+                .any(|&mask| (previous & u32::from(mask) != 0) != (flags & u32::from(mask) != 0))
+        };
+        [moved(self.scene), moved(self.walk)]
     }
 }
 

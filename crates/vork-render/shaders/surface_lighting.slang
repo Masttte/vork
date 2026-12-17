@@ -68,6 +68,8 @@ interface IShadows : IProbeVisibility {
         return RasterShadowVisibility(visibility_direction(world,normal,record,light,direction,distance,position_error,index,count,fibre));
     }
     static bool rough_sheet_direct() {return false;}
+    static bool sample_glossy_world(Surface surface) {return false;}
+    static bool defer_world(float3 world,float3 error,float3 direction,float3 weight,float3 radiance) {return false;}
     static void record_direct(float3 contribution) {}
     static float thickness(uint object,float3 world,float3 direction);
 }
@@ -492,6 +494,39 @@ Response analytic_radiance_at<V:IVariant, S:IShadows, let rank_direction:bool>(V
     return o;
 }
 
+// Integrate the base or coat World response at the actual microfacet directions.
+// Local providers stay in the immediate sum. A deferred World tap carries its
+// final receiver weight through the shared visibility stages.
+float3 glossy_quadrature<V:IVariant,S:IShadows>(Closure closure,float3 view,float3 normal,float3 world,
+    float3 error,AnalyticRadiance policy,bool world_specular,bool sample_world,uint sample_index,float3 compensation,
+    float3 scale,float3 receiver_weight,out float3 untraced_world) {
+    let ordinary=reflection_quadrature_samples<V>(closure);
+    let samples=sample_world ? (frame.environment.x>0. ? REG_SURFACE_QUADRATURE_SAMPLES
+        : max(ordinary,REG_CONSTANT_WORLD_QUADRATURE_SAMPLES)) : ordinary;
+    let rotations=quadrature_rotations(sample_index);
+    let weight_scale=scale/float(samples*rotations);
+    float3 integrated=0.;
+    untraced_world=0.;
+    for(uint j=0u;j<rotations;j++) {
+        let rotation=quadrature_rotation(j,sample_index,S.sample_count());
+        for(uint i=0u;i<samples;i++) {
+            float3 direction;
+            let weight=specular_quadrature_sample(closure,view,specular_quadrature_point(i,rotation,samples),direction,compensation);
+            let provider=receiver_provider(world,normal,view,direction,policy.capture_endpoint ? 1. : 0.,frame,env_specular,env_sampler,policy.capture_endpoint,world_specular);
+            var tap=weight_scale*weight*provider.radiance;
+            if(!provider.local) {
+                if(policy.glossy_footprint.x>=0.) {
+                    if(any(tap!=float3(0.))) tap*=S.glossy_visibility(world,policy.hit_face,error,direction,policy.glossy_footprint);
+                }
+                else if(sample_world && S.defer_world(world,error,direction,weight_scale*weight*receiver_weight,provider.radiance)) continue;
+                else untraced_world+=tap;
+            }
+            integrated+=tap;
+        }
+    }
+    return integrated;
+}
+
 #if defined(VORK_SURFACE_SLANG_OUTLINE) && (defined(VORK_NO_IMPLICIT) || !defined(VORK_CAMERA_SPLIT))
 [noinline]
 #endif
@@ -635,28 +670,16 @@ Response surface_radiance_at<V:IVariant,S:IShadows>(Varying v, Surface s, Layers
         }
     }
 #endif
-    if (reflection_quadrature<V>(c) && glossy_enabled && !policy.indirect_only && receiver_reflection_active(frame,world_specular)) {
-        var integrated=float3(0.);
-        var integrated_world=float3(0.);
-        let samples=reflection_quadrature_samples<V>(l.base);
-        for (uint j=0u;j<quadrature_rotations(quadrature_sample);j++) {
-            let rotation=quadrature_rotation(j,quadrature_sample,S.sample_count());
-            for (uint i=0u;i<samples;i++) {
-                float3 direction;
-                let weight=specular_quadrature_sample(l.base,view,specular_quadrature_point(i,rotation,samples),direction,specular.metal_compensation);
-                let provider=receiver_provider(v.world,n,view,direction,policy.capture_endpoint ? 1. : 0.,frame,env_specular,env_sampler,policy.capture_endpoint,world_specular);
-                var contribution=reflection_scale*weight*provider.radiance;
-                if(!provider.local && any(contribution!=float3(0.))) {
-                    if(policy.glossy_footprint.x>=0.) contribution*=S.glossy_visibility(v.world,policy.hit_face,position_error,direction,policy.glossy_footprint);
-                    else integrated_world+=contribution;
-                }
-                integrated+=contribution;
-            }
-        }
+    let sample_world=!s.is_hair && world_specular && !policy.indirect_only && S.sample_glossy_world(s);
+    let receiver_weight=sample_world ? s.weight*material_visibility*exposure : 0.;
+    if ((reflection_quadrature<V>(c) || (sample_world && any(reflected!=float3(0.)))) && glossy_enabled && !policy.indirect_only && receiver_reflection_active(frame,world_specular)) {
+        float3 integrated_world;
+        let integrated=glossy_quadrature<V,S>(l.base,view,n,v.world,position_error,policy,world_specular,sample_world,quadrature_sample,
+            specular.metal_compensation,float3(reflection_scale),receiver_weight*(layer.active ? layer.base_scale : float3(1.)),integrated_world);
         let original_world=receiver_reflection(v.world,n,view,reflect(-view,n),policy.capture_endpoint ? 1. : roughness,frame,env_specular,env_sampler,policy.capture_endpoint,world_specular);
-        let reflection_delta=integrated/float(samples*quadrature_rotations(quadrature_sample))-indirect_reflected*original_world;
+        let reflection_delta=integrated-indirect_reflected*original_world;
         ambient+=reflection_delta;reflection_environment+=reflection_delta;
-        base_world_environment=integrated_world/float(samples*quadrature_rotations(quadrature_sample));
+        base_world_environment=integrated_world;
     }
     var coat_environment=float3(0.);
     var coat_world_environment=float3(0.);
@@ -677,26 +700,9 @@ Response surface_radiance_at<V:IVariant,S:IShadows>(Varying v, Surface s, Layers
 #endif
             coat_ambient=select(received,layer.coat_moment*world,float3(0.));
             if(!local) {coat_world_environment=coat_ambient;}
-            if(layer.anisotropic) {
-                let coat=transport_coat_closure(c);
-                var integrated=float3(0.);var integrated_world=float3(0.);
-                let samples=reflection_quadrature_samples<V>(coat);
-                for(uint j=0u;j<quadrature_rotations(quadrature_sample);j++) {
-                    let rotation=quadrature_rotation(j,quadrature_sample,S.sample_count());
-                    for(uint i=0u;i<samples;i++) {
-                        float3 direction;
-                        let weight=specular_quadrature_sample(coat,view,specular_quadrature_point(i,rotation,samples),direction,float3(0.));
-                        let provider=receiver_provider(v.world,cn,view,direction,policy.capture_endpoint ? 1. : 0.,frame,env_specular,env_sampler,policy.capture_endpoint,world_specular);
-                        var contribution=weight*provider.radiance;
-                        if(!provider.local && any(contribution!=float3(0.))) {
-                            if(policy.glossy_footprint.x>=0.) contribution*=S.glossy_visibility(v.world,policy.hit_face,position_error,direction,policy.glossy_footprint);
-                            else integrated_world+=contribution;
-                        }
-                        integrated+=contribution;
-                    }
-                }
-                coat_ambient=l.throughput*c.coat_weight*integrated/float(samples*quadrature_rotations(quadrature_sample));
-                coat_world_environment=l.throughput*c.coat_weight*integrated_world/float(samples*quadrature_rotations(quadrature_sample));
+            if(layer.anisotropic || sample_world) {
+                coat_ambient=glossy_quadrature<V,S>(transport_coat_closure(c),view,cn,v.world,position_error,policy,world_specular,sample_world,quadrature_sample,
+                    float3(0.),float3(l.throughput*c.coat_weight),receiver_weight,coat_world_environment);
             }
         }
         let fuzz=layer.fuzz;

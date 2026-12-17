@@ -70,26 +70,17 @@ impl Sample {
         }
     }
 }
-pub(crate) fn sample<N: std::ops::Index<usize, Output = EvalNode> + ?Sized>(
-    node: Option<usize>,
-    nodes: &N,
-    worlds: &[Mat4],
-) -> Result<Sample> {
-    let Some(index) = node else {
-        return Ok(Sample {
-            color: v2::ENVIRONMENT_COLOR,
-            intensity: v2::LightShape::Environment.default_energy(),
-            rotation: Mat4::IDENTITY,
-        });
+pub(crate) fn light_values(node: Option<&EvalNode>) -> Result<([f32; 3], f32)> {
+    let Some(node) = node else {
+        return Ok((v2::ENVIRONMENT_COLOR, v2::LightShape::Environment.default_energy()));
     };
-    // Nodes are this frame's sampled values; tracks were applied by the frame sampler.
     let NodeKind::Light {
         shape: v2::LightShape::Environment,
         color,
         energy: intensity,
         material,
         ..
-    } = &nodes[index].node.kind
+    } = &node.node.kind
     else {
         bail!("environment node lost its installed light kind");
     };
@@ -103,6 +94,17 @@ pub(crate) fn sample<N: std::ops::Index<usize, Output = EvalNode> + ?Sized>(
         color.iter().all(|v| v.is_finite() && *v >= 0.) && intensity.is_finite() && intensity >= 0.,
         "environment color and intensity must be finite and nonnegative"
     );
+    Ok((color, intensity))
+}
+pub(crate) fn sample<N: std::ops::Index<usize, Output = EvalNode> + ?Sized>(
+    node: Option<usize>,
+    nodes: &N,
+    worlds: &[Mat4],
+) -> Result<Sample> {
+    let (color, intensity) = light_values(node.map(|i| &nodes[i]))?;
+    let Some(index) = node else {
+        return Ok(Sample { color, intensity, rotation: Mat4::IDENTITY });
+    };
     let frame = if crate::buffers::node_collapsed(nodes, index) || crate::collapsed(worlds[index]) {crate::values::node_view(index, nodes, worlds)?.inverse()} else {worlds[index]};
     let (_, rotation, _) = frame.to_scale_rotation_translation();
     Ok(Sample {

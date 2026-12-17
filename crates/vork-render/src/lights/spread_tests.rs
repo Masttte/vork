@@ -709,3 +709,50 @@ void numerical_test(uint3 id:SV_DispatchThreadID) {
     assert!(v[0][0] < 1./19. && v[0][1] > 19.);
     Ok(())
 }
+/// Shared glossy continuation traverses the tree before evaluating the face.
+#[test]
+fn translated_rectangle_tree_encloses_both_face_edges() -> Result<()> {
+    let mut light = spread_light("rectangle", std::f32::consts::PI);
+    light.position[0] = 262144.;
+    light.emitter_u[0] = 0.03125;
+    let sources = tree::analytic_sources(&[light]);
+    let tree = tree::Tree::build(&sources)?;
+    let root = tree.nodes[0];
+    let x = f64::from(light.position[0]);
+    let half_width = 0.5 * f64::from(light.emitter_u[0]);
+    assert!(f64::from(root.lower_power[0]) <= x - half_width);
+    assert!(f64::from(root.upper_infinite[0]) >= x + half_width);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires supported GPU and pinned Slang"]
+fn translated_rectangle_survives_slab_roundoff() -> Result<()> {
+    let mut light = spread_light("rectangle", std::f32::consts::PI);
+    light.position[0] = 262144.;
+    light.emitter_u[0] = 0.03125;
+    let tree = tree::Tree::build(&tree::analytic_sources(&[light]))?;
+    let root = tree.nodes[0];
+    let origin = -277029.78125_f32;
+    let dx = 0.6873227358_f32;
+    let dz = 0.7263521552_f32;
+    let x = -f64::from(origin) * f64::from(dx) / f64::from(dz);
+    assert!((x - f64::from(light.position[0])).abs() < f64::from(light.emitter_u[0]) / 2.);
+    let source = format!(r#"
+import light_tree;
+[[vk::binding(0,0)]] RWStructuredBuffer<float4> result;
+[shader("compute")][numthreads(1,1,1)]
+void numerical_test(uint3 id:SV_DispatchThreadID) {{
+    let origin=float3(0.,0.,{origin:?});
+    let inverse=1./float3({dx:?},1.,{dz:?});
+    let lower=float3({:?},{:?},{:?});
+    let upper=float3({:?},{:?},{:?});
+    let parallel=bool3(false,true,false);
+    let in_range=lamp_bounds_hit(origin,inverse,parallel,lower,upper,400000.);
+    let too_short=lamp_bounds_hit(origin,inverse,parallel,lower,upper,300000.);
+    result[0]=float4(float(in_range),float(too_short),0.,0.);
+}}"#, root.lower_power[0],root.lower_power[1],root.lower_power[2],
+        root.upper_infinite[0],root.upper_infinite[1],root.upper_infinite[2]);
+    assert_eq!(numerical(&source, 1)?[0], [1.,0.,0.,0.]);
+    Ok(())
+}

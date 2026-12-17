@@ -59,11 +59,7 @@ fn embed_skill() {
 fn program_input_help() {
     use std::fmt::Write;
     use vork_slang::{Abi, Compiler};
-    let abi = Abi {
-        aov_count: 0,
-        context: Abi::spec_context(),
-        closure: vork_slang::openpbr_fields(),
-    };
+    let abi = Abi::openpbr(0);
     let compiler = Compiler::discover();
     println!("cargo:rerun-if-env-changed=VORK_SLANGC");
     // Includes and imported modules also affect reflection.

@@ -161,8 +161,10 @@ impl ExpandedUpload {
             decoded_mesh_bytes(shape_vertices as u64, shape_indices),
         ));
         let device = streams.iter().sum();
-        let upload_resident = if layout.deform { decoded } else { device };
-        let upload_peak = if layout.deform { upload_resident + streams[0] + streams[1] } else { device };
+        // Evaluated draws share the decoded mesh and upload packed streams
+        // immediately. Static pages accumulate until the batch is uploaded.
+        let upload_resident = if layout.deform { 0 } else { device };
+        let upload_peak = if layout.deform { streams[0] + streams[1] } else { device };
         Ok(ExpandedMemory { layout, decoded, decode_peak, upload_peak, upload_resident, device })
     }
 }
@@ -748,7 +750,7 @@ mod tests {
     }
 
     #[test]
-    fn deformable_point_upload_admits_both_decoded_copies() -> Result<()> {
+    fn deformable_point_upload_shares_the_decode_and_budgets_packing() -> Result<()> {
         let count = 16;
         let sides = 9;
         let names = ["density".to_owned(), "absent".to_owned()];
@@ -783,25 +785,14 @@ mod tests {
                     + size_of_val(mesh.point_widths.as_slice()) + size_of_val(mesh.point_normals.as_slice())
                     + mesh.attributes.values().map(|column| size_of_val(column.as_slice())).sum::<usize>()
             };
-            let clone = mesh.clone();
-            let packed = vertices.len() + attributes.len();
-            let old_budget = (decoded_bytes(&mesh) + packed + size_of_val(mesh.indices.as_slice())) as u64;
-            let actual_peak = (decoded_bytes(&mesh) + decoded_bytes(&clone) + packed) as u64;
-            let limits = wgpu::Limits::default();
-            let memory = upload.memory("cloud", &limits)?;
-            for host in [old_budget, actual_peak - 1] {
-                let mut budget = ExpandedBudget::default();
-                budget.admit_decode("cloud", &memory, Some(host))?;
-                let error = budget.admit_upload(
-                    "cloud", &memory, Some(host - decoded_bytes(&mesh) as u64), || None, u64::MAX,
-                ).unwrap_err();
-                assert!(error.to_string().contains("bytes of host memory"));
-            }
+            let packed = (vertices.len() + attributes.len()) as u64;
+            let memory = upload.memory("cloud", &wgpu::Limits::default())?;
             let mut budget = ExpandedBudget::default();
-            budget.admit_decode("cloud", &memory, Some(actual_peak))?;
-            budget.admit_upload(
-                "cloud", &memory, Some(actual_peak - decoded_bytes(&mesh) as u64), || None, u64::MAX,
-            )?;
+            budget.admit_decode("cloud", &memory, Some(memory.decode_peak))?;
+            assert_eq!(budget.host, decoded_bytes(&mesh) as u64);
+            assert!(budget.admit_upload("cloud", &memory, Some(packed - 1), || None, u64::MAX).is_err());
+            budget.admit_upload("cloud", &memory, Some(packed), || None, u64::MAX)?;
+            assert_eq!(budget.host, decoded_bytes(&mesh) as u64);
         }
         Ok(())
     }

@@ -219,6 +219,7 @@ registry! {
     // dependency proofs, independent of selected-lobe storage.
     // Surface emission alone defines sampled source support. Lit is authored response.
     // Nonzero scattering weights, independent of opacity and emission.
+    EFFECT_SURFACE_SPECULAR_WEIGHT: u32 => u32, "REG_EFFECT_SURFACE_SPECULAR_WEIGHT" = 37;
     EFFECT_SURFACE_BASE_WEIGHT: u32 => u32, "REG_EFFECT_SURFACE_BASE_WEIGHT" = 36;
     EFFECT_SURFACE_TRANSMISSION_DEPTH: u32 => u32, "REG_EFFECT_SURFACE_TRANSMISSION_DEPTH" = 35;
     EFFECT_SURFACE_METAL: u32 => u32, "REG_EFFECT_SURFACE_METAL" = 34;
@@ -287,7 +288,7 @@ registry! {
     VISIBILITY_LENS_LOCATION: u32 => u32, "REG_VISIBILITY_LENS_LOCATION" = 19;
     VISIBILITY_PASS_LOCATION: u32 => u32, "REG_VISIBILITY_PASS_LOCATION" = 18;
     // The transparent fragment lists' header and one record (decoupled_slots.slang FragmentLayout).
-    FRAGMENT_HEADER_WORDS: u32 => u32, "REG_FRAGMENT_HEADER_WORDS" = 73;
+    FRAGMENT_HEADER_WORDS: u32 => u32, "REG_FRAGMENT_HEADER_WORDS" = 75;
     // Full-roughness screen refraction footprint in pixels: the opaque image
     // pyramid's levels reach it (passes/decoupled.rs refraction_levels).
     TRANSMISSION_BLUR_DIAMETER: f32 => f32, "REG_TRANSMISSION_BLUR_DIAMETER" = 48.;
@@ -353,13 +354,15 @@ registry! {
     // 1 header + 32 * 7 caster records (225) + 95 causal pass-to-pass feedback words.
     PHOTON_CASTER_TABLE_WORDS: u32 => u32, "REG_PHOTON_CASTER_TABLE_WORDS" = 320;
     PHOTON_META_WORDS: u32 => u32, "REG_PHOTON_META_WORDS" = 40;
-    PHOTON_POSITION: u32 => u32, "REG_PHOTON_POSITION" = 0;
-    PHOTON_FLUX: u32 => u32, "REG_PHOTON_FLUX" = 3;
-    PHOTON_INCOMING: u32 => u32, "REG_PHOTON_INCOMING" = 6;
+    PHOTON_FLUX: u32 => u32, "REG_PHOTON_FLUX" = 0;
+    PHOTON_INCOMING: u32 => u32, "REG_PHOTON_INCOMING" = 3;
+    PHOTON_COUNTS: u32 => u32, "REG_PHOTON_COUNTS" = 6;
+    PHOTON_WAVELENGTH: u32 => u32, "REG_PHOTON_WAVELENGTH" = 7;
+    PHOTON_SPECTRAL_FLUX: u32 => u32, "REG_PHOTON_SPECTRAL_FLUX" = 8;
+    // Both grid walks read object, position and next before accepting a photon.
+    // Keep those five words together so rejected links touch fewer cache lines.
     PHOTON_OBJECT: u32 => u32, "REG_PHOTON_OBJECT" = 9;
-    PHOTON_COUNTS: u32 => u32, "REG_PHOTON_COUNTS" = 10;
-    PHOTON_WAVELENGTH: u32 => u32, "REG_PHOTON_WAVELENGTH" = 11;
-    PHOTON_SPECTRAL_FLUX: u32 => u32, "REG_PHOTON_SPECTRAL_FLUX" = 12;
+    PHOTON_POSITION: u32 => u32, "REG_PHOTON_POSITION" = 10;
     PHOTON_NEXT: u32 => u32, "REG_PHOTON_NEXT" = 13;
     PHOTON_RECORD_WORDS: u32 => u32, "REG_PHOTON_RECORD_WORDS" = 14;
     // Dielectric interior arena geometry (materials::BoundaryArena encodes it on

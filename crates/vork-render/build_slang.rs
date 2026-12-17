@@ -294,6 +294,7 @@ pub fn compile(out: &Path, closure_dir: &Path, packages: &crate::build_lock::Ren
     runtime_modules.write("material_bindings", crate::binding_abi::material_source());
     runtime_modules.write("vork_constants", renderer_registry::generate(true));
     runtime_modules.copy("program_trace", "../vork-slang/src/trace_types.slang");
+    runtime_modules.copy("vork_coordinates", "../vork-slang/src/vork_coordinates.slang");
     runtime_modules.copy("vork_sampling", "../vork-slang/src/vork_sampling.slang");
     runtime_modules.copy("vork_procedurals", "../vork-slang/src/vork_procedurals.slang");
     // The same core and Rust-registry constants used by std programs and the oracle.
@@ -309,7 +310,7 @@ pub fn compile(out: &Path, closure_dir: &Path, packages: &crate::build_lock::Ren
     let camera_source="../../libraries/std/camera.slang";
     println!("cargo:rerun-if-changed={camera_source}");
     println!("cargo:rerun-if-changed=src/camera_dispatch_native.rs");
-    let abi=vork_slang::Abi {aov_count:0,context:vork_slang::Abi::spec_context(),closure:vork_slang::openpbr_fields()};
+    let abi=vork_slang::Abi::openpbr(0);
     let mut camera_key = compiler_key.clone();
     for tree in ["../vork-slang/src", "../../libraries"] {
         println!("cargo:rerun-if-changed={tree}");

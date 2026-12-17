@@ -295,6 +295,7 @@ pub(crate) fn subset(s: &InstalledScene, root: Option<&str>) -> Result<Subset> {
 }
 
 pub(crate) struct CaptureView {
+    separate_controls: bool,
     pub(crate) view: crate::view::ViewState,
     uniforms: wgpu::Buffer,
     sampled_uniforms: Vec<Uniform>,
@@ -333,15 +334,20 @@ impl CaptureView {
             },
             Some(&subset),
         )?;
+        // Use the same nominal camera sample as the main view, independent
+        // of scene materials, light throughput and volume scattering.
+        let separate_controls = image.settings.settings.integrator.is_path() && desc.outputs.controls();
+        let uniform_count = view.sample_count + usize::from(separate_controls);
         let uniforms = crate::gpu_memory::buffer(&r.device, &wgpu::BufferDescriptor {
             label: Some("capture sample uniforms"),
-            size: view.sample_count as u64 * std::mem::size_of::<Uniform>() as u64,
+            size: uniform_count as u64 * std::mem::size_of::<Uniform>() as u64,
             usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         let camera_selections = view.camera_cull.sample_values(&r.device, view.sample_count as u32);
         Ok(Self {
-            sampled_uniforms: Vec::with_capacity(view.sample_count),
+            separate_controls,
+            sampled_uniforms: Vec::with_capacity(uniform_count),
             view,
             uniforms,
             camera_selections,
@@ -428,6 +434,13 @@ impl CaptureView {
                     &mut frame.changes, values, sample as u32);
             }
         }
+        if self.separate_controls {
+            let mut controls = self.sampled_uniforms[0];
+            controls.integrator[0] = 1;
+            controls.integrator[2] = 1;
+            controls.temporal[1] = 1.;
+            self.sampled_uniforms.push(controls);
+        }
         self.view.post.compositor_inputs.upload(s, base.scene[0], &mut frame.changes)?;
         frame.changes.upload(
             &self.uniforms,
@@ -479,8 +492,13 @@ impl CaptureView {
     ) -> Result<()> {
         let samples = self.view.sample_count as u32;
         let frame = &mut self.view;
-        for sample in 0..samples {
-            frame.sample_index = sample as usize;
+        // The extra uniform uses the first capture pose and culling selection.
+        // Run it first so the colour pass sees the resolved camera controls.
+        for sample in self.separate_controls.then_some(samples).into_iter().chain(0..samples) {
+            let nominal = sample == samples;
+            frame.nominal_sample = nominal;
+            frame.color_enabled = !nominal;
+            frame.sample_index = if nominal { 0 } else { sample as usize };
             encoder.copy_buffer_to_buffer(
                 &self.uniforms,
                 u64::from(sample) * std::mem::size_of::<Uniform>() as u64,
@@ -493,7 +511,7 @@ impl CaptureView {
                 photon_bounds.publish_uniform(encoder, &frame.uniform);
             }
             if let Some(values) = &self.camera_selections {
-                frame.camera_cull.copy_sample(encoder, changes, values, sample);
+                frame.camera_cull.copy_sample(encoder, changes, values, frame.sample_index as u32);
             }
             let bits = crate::graph::RunBits {
                 color: frame.color_enabled, final_sample: sample + 1 == samples,
@@ -502,6 +520,7 @@ impl CaptureView {
             let view = &*frame;
             let mut noisy_saved = false;
             for step in &view.steps {
+                if nominal && step.pass != crate::graph::Pass::Path { continue; }
                 if bits.runs(step.run) {
                     if step.pass == crate::graph::Pass::Denoise {
                         if let Some(raw) = &view.post.noisy_accumulation {

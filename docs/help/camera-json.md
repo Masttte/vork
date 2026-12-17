@@ -7,7 +7,10 @@ R: mat3; row-major world-to-camera rotation; OpenCV +X right, +Y down, +Z forwar
 t: vec3; world-to-camera translation; metres; camera point = R * world point + t
 dist: number[5]; OpenCV [k1,k2,p1,p2,k3]; always zero for the pinhole camera
 image_size: uvec2; [width,height] pixels
-orthographic: {height:number}; vork-specific extension; vertical extent in metres; no K
+orthographic: {height:number,width?:number}; vertical extent in metres, no K
+A downscaled frame_budget preview includes width in metres when the projected film and
+pixel grid have different aspects. Use it for horizontal projection. Otherwise
+derive width from height and image_size.
 frame_start: integer; frame sequences only (absent for --at stills); absolute index of frames[0], so frames[i] is frame frame_start+i
 frames: object[]; frame index/fps defines nominal output time; evaluated pose uses numeric seconds; constant fields at clip root, varying fields per frame
 

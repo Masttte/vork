@@ -3,7 +3,7 @@
 //! shading context; its renderer object index stays internal to `vork`.
 pub(crate) fn module(native: bool) -> String {
     let transforms = [
-        ("object_to_generated", "uint object_index, float3 position", "let bounds=objects[object_index].reserved; let minimum=float3(asfloat(material_words[bounds]),asfloat(material_words[bounds+1u]),asfloat(material_words[bounds+2u])); let extent=float3(asfloat(material_words[bounds+3u]),asfloat(material_words[bounds+4u]),asfloat(material_words[bounds+5u])); return (position-minimum)/select(extent!=float3(0.),extent,float3(1.));"),
+        ("object_to_generated", "uint object_index, float3 position", "return generated_coordinate(objects[object_index].reserved,position,material_words);"),
         ("world_to_object", "uint object_index, float3 position", "return mul(float4(position,1.),transpose(object_normal(object_index))).xyz;"),
         ("world_vector_to_object", "uint object_index, float3 delta", "return mul(float4(delta,0.),transpose(object_normal(object_index))).xyz;"),
         ("object_direction_to_world", "uint object_index, float3 direction", "return normalize(mul(float4(direction,0.),object_model(object_index)).xyz);"),

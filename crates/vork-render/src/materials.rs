@@ -320,22 +320,18 @@ impl FrameMaterials {
     }
 }
 impl MaterialTable {
-    pub(crate) fn set_program_bins(&mut self, queue: &wgpu::Queue, bins: &std::collections::HashMap<u32, u32>) {
-        if bins.is_empty() { return; }
-        let stride = std::mem::size_of::<MaterialRecord>();
-        let count = self.records.len() / stride;
-        let tag_offset = std::mem::offset_of!(MaterialRecord, tag);
-        for i in 0..count {
-            let base = i * stride + tag_offset;
-            let tag0 = u32::from_ne_bytes(self.records[base..base + 4].try_into().unwrap());
-            if let Some(&rep) = bins.get(&tag0) {
-                let bytes = rep.to_ne_bytes();
-                self.records[base + 4..base + 8].copy_from_slice(&bytes);
-                if let Some(shared) = &self.shared {
-                    queue.write_buffer(&shared.records, (base + 4) as u64, &bytes);
-                }
+    pub(crate) fn set_program_bins(
+        &mut self,
+        queue: &wgpu::Queue,
+        record_count: usize,
+        bins: &std::collections::HashMap<u32, u32>,
+    ) {
+        let shared = self.shared.as_ref();
+        apply_program_bins(&mut self.records, record_count, bins, |offset, bytes| {
+            if let Some(shared) = shared {
+                queue.write_buffer(&shared.records, offset, bytes);
             }
-        }
+        });
     }
 
     pub(crate) fn words(&self, offset: usize, len: usize) -> Vec<u32> {
@@ -1032,7 +1028,7 @@ impl PendingMaterial {
                 && (self.record.get("transmission_color").iter().any(|&v|v<1.) || self.record.bound("transmission_color")))
     }
     /// Whether this material can participate in the refractive photon caustic chain.
-    /// Excludes thin sheets, full metals, very rough frosted glass, and clear
+    /// Excludes thin sheets, full metals, rough non-dispersive glass, and clear
     /// index-matched null solids (which pass straight light without focusing).
     pub(crate) fn caustic_caster(&self) -> bool {
         if !self.solid_transmission() { return false; }
@@ -1042,6 +1038,8 @@ impl PendingMaterial {
         }
         if !self.record.bound("specular_roughness")
             && self.record.get("specular_roughness")[0] > 0.25
+            && !self.record.bound("transmission_dispersion_scale")
+            && self.record.get("transmission_dispersion_scale")[0] == 0.
         {
             return false;
         }
@@ -4193,7 +4191,7 @@ impl BindingSignature {
                 // reflected input prefix, so this write leaves their installed words intact.
                 let values = crate::programs::input_values(&next.materials[name])?;
                 let words = program.inputs.effect_words(&values, &Default::default())?;
-                let facts = crate::programs::ProgramFacts::from_probe(&program.effect_probe()?, &words, unit_alpha_words);
+                let facts = crate::programs::ProgramFacts::from_probe(program.effect_probe_shared()?.as_ref(), &words, unit_alpha_words);
                 if !installed.same_transport(facts) { return Ok(None); }
                 let pack = |values: &InputValues| program.inputs.pack(values, |_,_| Ok(0));
                 let mut words = installed_words(program.inputs.words);
@@ -4728,4 +4726,65 @@ fn phased_programs_keep_their_material_prefix() -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Writes program bin representatives (`tag[1]`) across only the `record_count`
+/// `MaterialRecord` entries at the start of `records`, leaving the trailing
+/// `material_words` region (program inputs, tables, VM bytecode) untouched.
+fn apply_program_bins(
+    records: &mut [u8],
+    record_count: usize,
+    bins: &std::collections::HashMap<u32, u32>,
+    mut on_write: impl FnMut(u64, &[u8; 4]),
+) {
+    if bins.is_empty() {
+        return;
+    }
+    let stride = std::mem::size_of::<MaterialRecord>();
+    let count = record_count.min(records.len() / stride);
+    let tag_offset = std::mem::offset_of!(MaterialRecord, tag);
+    for i in 0..count {
+        let base = i * stride + tag_offset;
+        let tag0 = u32::from_ne_bytes(records[base..base + 4].try_into().unwrap());
+        if let Some(&rep) = bins.get(&tag0) {
+            let bytes = rep.to_ne_bytes();
+            records[base + 4..base + 8].copy_from_slice(&bytes);
+            on_write((base + 4) as u64, &bytes);
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn set_program_bins_only_updates_material_records_prefix() {
+    let stride = std::mem::size_of::<MaterialRecord>();
+    let tag_offset = std::mem::offset_of!(MaterialRecord, tag);
+    let mut rec0 = MaterialRecord::zeroed();
+    rec0.tag[0] = 8;
+    let mut rec1 = MaterialRecord::zeroed();
+    rec1.tag[0] = 3;
+    let mut bytes = bytemuck::cast_slice(&[rec0, rec1]).to_vec();
+    let tail_start = bytes.len();
+    // Append a `material_words` tail (e.g. VM bytecode) whose word at a
+    // MaterialRecord-stride boundary matches a program tag in `bins`.
+    let mut tail = vec![0xdead_beef_u32; stride / 4 * 2];
+    let trap_word = tag_offset / 4;
+    tail[trap_word] = 8;
+    tail[trap_word + 1] = 0x00f7_0101;
+    bytes.extend_from_slice(bytemuck::cast_slice(&tail));
+
+    let bins = std::collections::HashMap::from([(8u32, 7u32)]);
+    let mut writes = Vec::new();
+    apply_program_bins(&mut bytes, 2, &bins, |off, val| writes.push((off, *val)));
+
+    assert_eq!(writes, vec![((tag_offset + 4) as u64, 7u32.to_ne_bytes())]);
+    let out0: MaterialRecord = bytemuck::pod_read_unaligned(&bytes[0..stride]);
+    let out1: MaterialRecord = bytemuck::pod_read_unaligned(&bytes[stride..2 * stride]);
+    assert_eq!(out0.tag[1], 7, "record 0 bin rep updated");
+    assert_eq!(out1.tag[1], 0, "record 1 untouched");
+    assert_eq!(
+        &bytes[tail_start..],
+        bytemuck::cast_slice::<u32, u8>(&tail),
+        "material_words tail must never be mutated by set_program_bins"
+    );
 }

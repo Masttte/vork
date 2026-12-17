@@ -244,11 +244,18 @@ void processPair(float tickDuration, uint pair, Inputs inputs) {
         // its own surface again. Certify that the centres cannot pass the
         // opposite support planes, including rotation throughout the step.
         float clearance = gap + radius - inputs.contact_distance;
-        if (clearance > 0. && solvedContact(pair,a,b,sa,sb) &&
-            canAdvance(pose, a,sa,b,sb,witness_kind_load(pair),axis,clearance,linear,remaining))
-            limit = remaining;
-        else if (limit == 0. && local_step_load(root) == 0.)
+        float interiorLimit = 0.;
+        if (clearance > 0. && solvedContact(pair,a,b,sa,sb)) {
+            uint kind = witness_kind_load(pair);
+            if (canAdvance(pose,a,sa,b,sb,kind,axis,clearance,linear,remaining))
+                limit = remaining;
+            else if (closing > 0.)
+                // The swept support bound also certifies a proper fraction of the tick.
+                interiorLimit = min(remaining, clearance / closing);
+        }
+        if (limit == 0. && local_step_load(root) == 0.)
             limit = alternateInterval(pose, a,sa,b,sb,sweep,0.05*radius,remaining);
+        limit = max(limit, interiorLimit);
     }
     safe_interval_store(pair, limit);
 }

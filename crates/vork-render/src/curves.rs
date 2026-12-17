@@ -608,6 +608,20 @@ pub(crate) fn project(
     Ok(result)
 }
 
+/// Point sides an installation draws: the projection, capped to the raster
+/// point budgets. Installation and every camera-edit check compare these.
+pub(crate) fn installed_sides(
+    scene: &Scene,
+    nodes: &[crate::install::EvalNode],
+    meshes: &std::collections::HashMap<usize,ProjectionGeometry>,
+    animation: &crate::animation::Plan,
+    views: &std::collections::BTreeMap<String,Vec<[u32;2]>>,
+) -> Result<std::collections::HashMap<String, usize>> {
+    let mut sides = project(scene, nodes, meshes, animation, views)?;
+    crate::buffers::cap_raster_point_sides(scene, nodes, meshes, &mut sides);
+    Ok(sides)
+}
+
 #[cfg(test)]
 mod projected_tests {
     use super::*;

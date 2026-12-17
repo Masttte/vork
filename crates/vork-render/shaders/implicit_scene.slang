@@ -64,7 +64,7 @@ FieldHit field_intersection<G:IHitGeometry>(G g,uint descriptor,uint object,floa
     SceneImplicitGrid<G> grid;grid.g=g;grid.descriptor=descriptor;
     grid.acceleration=g.word(descriptor+4u+4u*g.word(descriptor+3u));
     let strictly_positive=g.load(grid.acceleration,0u)==2u;
-    let root=implicit_grid_hit(grid,0.,p,d,minimum,maximum,strictly_positive);
+    let root=vork_device_call_implicit_grid_hit(grid,0.,p,d,minimum,maximum,strictly_positive);
     FieldHit h={};h.found=root.found && root.valid;h.t=root.distance;h.local=p+d*h.t;
     if(REG_LOOP_CENSUS_ENABLED!=0u && root.cells_visited>0u) {
         let dims=grid.dimensions();

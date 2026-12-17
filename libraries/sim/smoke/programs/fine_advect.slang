@@ -6,6 +6,7 @@
 struct Inputs {
     float3 cell = float3(1.);
     float3 origin = float3(0.);
+    uint closed_faces;
 };
 
 #define SPARSE_GROUP_TRAVERSAL
@@ -14,6 +15,7 @@ groupshared uint fineOldHaloPages[8];
 
 struct FineAdvectDomain {
     int3 fineDims;
+    uint closedFaces;
     int3 coarseDims;
     float3 fineCell;
     int3 haloOrigin;
@@ -65,8 +67,7 @@ struct FineAdvectDomain {
 
     float3 fine_donor<let sharedStencil:bool>(int3 p) {
         if (sharedStencil) return fineScalarHalo[halo_index(p)];
-        if (any(p < 0) || any(p >= fineDims)) return float3(0.);
-        uint j = fine_old_index(p);
+        uint j = fine_old_index(fine_scalar_cell(p, fineDims, closedFaces));
         if (j == 0xffffffffu) return float3(0.);
         return float3(fine_d_load(j), fine_t_load(j), fine_fuel_load(j));
     }
@@ -171,6 +172,7 @@ void compute(ComputeContext ctx, Inputs i) {
     GroupMemoryBarrierWithGroupSync();
     for (uint index = lane; index < 512u; index += 64u) {
         int3 p = haloOrigin + int3(uint3(index, index >> 3, index >> 6) & 7u);
+        p = fine_scalar_cell(p, fdims, i.closed_faces);
         float3 q = float3(0.);
         if (all(p >= 0) && all(p < fdims)) {
             int3 dt = (p >> 3) - baseTile;
@@ -188,6 +190,7 @@ void compute(ComputeContext ctx, Inputs i) {
     if (all(site < uint3(fdims))) {
         FineAdvectDomain dom = {
             fdims,
+            i.closed_faces,
             int3(coarse_shape_load(0)),
             0.5 * i.cell,
             haloOrigin

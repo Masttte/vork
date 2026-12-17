@@ -9,6 +9,17 @@ mod tests {
         Ok(vork_std::sim::evaluate("smoke", &request.to_string())?["scene"].clone())
     }
 
+    // These probes stop before the fine pass. Drop its initialization, repeat and
+    // display volume whose tile directory belongs to that repeat's arena.
+    fn isolate_coarse_pass(value: &mut Value) {
+        value["simulation"]["init"].as_array_mut().unwrap()
+            .retain(|pass| !pass.as_str().unwrap().starts_with("gas_fine_"));
+        value["simulation"]["repeats"].as_array_mut().unwrap().truncate(1);
+        value["nodes"].as_array_mut().unwrap().retain(|node| node["geometry"] != "gas_volume");
+        value["geometry"].as_object_mut().unwrap().remove("gas_volume");
+        value["materials"].as_object_mut().unwrap().remove("gas_medium");
+    }
+
     #[test]
     #[ignore = "requires Vulkan and pinned Slang"]
     fn plume_sources_sample_scalar_centres_and_mac_faces() -> Result<()> {
@@ -33,6 +44,7 @@ mod tests {
         let steps=value["simulation"]["steps"].as_array_mut().unwrap();
         let end=steps.iter().position(|p|p=="gas_forces").unwrap()+1;
         let omitted=steps.split_off(end);
+        isolate_coarse_pass(&mut value);
         value["simulation"]["repeats"][0]["end"]=json!(end);
         for pass in omitted {
             if !value["simulation"]["init"].as_array().unwrap().contains(&pass) {
@@ -76,6 +88,7 @@ mod tests {
                 "name": "gas", "dt": dt,
                 "domain": {"center": [4, 4, 4], "size": [8, 8, 8], "voxel_size": 1},
                 "buoyancy": 0, "cooling_rate": 0,
+                "shaping": {"disturbance": 0},
                 "sources": [
                     {"shape": "sphere", "center": [4.5, 4.5, 4.5], "radius": 2.0, "region": "surface",
                      "field": "density", "operation": "maximum", "value": 2.0},
@@ -89,6 +102,7 @@ mod tests {
             let steps = value["simulation"]["steps"].as_array_mut().unwrap();
             let end = steps.iter().position(|p| p == "gas_forces").unwrap() + 1;
             let omitted = steps.split_off(end);
+            isolate_coarse_pass(&mut value);
             value["simulation"]["repeats"][0]["end"] = json!(end);
             for pass in omitted {
                 if !value["simulation"]["init"].as_array().unwrap().contains(&pass) {
@@ -313,7 +327,7 @@ mod tests {
         let (prepared, pages) = admit_seed(r, &scene, base, &mut seed, &[], &Default::default(), |seed| seed.reserve(r))?;
         let attrs = seed.install(pages);
         let compute = Compute::install(r, &scene, base, Some(&attrs), &prepared, None, &[], &[], &[],
-            vork_time::Time::integer(24), 2., None, None, None, &[], &Default::default())?.unwrap();
+            vork_time::Time::integer(24), 2., None, None, None, &[], Default::default(), &Default::default())?.unwrap();
         let mut cursor = compute.cursor.lock().unwrap();
         let sim = scene.simulation.as_ref().unwrap();
         let scratch = scene.attempt_scratch()?;
@@ -370,7 +384,9 @@ mod tests {
         let zero = "import sim; public struct Inputs {}; public float3 force(Cell c, Inputs i){return float3(0.);}";
         let mut value = scene(json!({"zero":{"source":zero}}),json!({"name":"gas","boundary":"open",
             "dt":1,"domain":{"center":[4,4,4],"size":[8,8,8],"voxel_size":1},
-            "sources":[],"force":{"program":"zero"}}))?;
+            // A tracer enables the fine pass and its dual-rest advection columns.
+            "sources":[{"shape":"sphere","center":[4,4,4],"radius":1,
+                "field":"density","operation":"add","value":0}],"force":{"program":"zero"}}))?;
         value["simulation"].as_object_mut().unwrap().remove("solvers");
         // Seed spatially varying committed state (so any displaced transport shifts
         // the centre values) and sentinel stale values in every trial scratch column.
@@ -421,6 +437,7 @@ void compute(ComputeContext c, Inputs i) {
         // output with unmoved committed state so aliased scratch never leaks.
         value["simulation"]["init"].as_array_mut().unwrap().push(json!("seed"));
         value["simulation"]["steps"] = json!(["gas_advect", "gas_advect_correct"]);
+        isolate_coarse_pass(&mut value);
         let init = value["simulation"]["init"].as_array().unwrap().clone();
         let unused: Vec<_> = value["programs"].as_object().unwrap().iter()
             .filter(|(name, program)| program["schedule"] == "simulation"
@@ -1326,18 +1343,16 @@ void compute(ComputeContext tick, Inputs i) {
 
     #[test]
     #[ignore = "requires Vulkan and pinned Slang"]
-    fn free_air_transport_halo_follows_the_material_wake() -> Result<()> {
+    fn free_air_transport_halo_follows_outbound_momentum() -> Result<()> {
         let r = Renderer::new()?;
         let mut value = scene(json!({}), json!({
             "name":"gas","boundary":"open",
-            "sources":[{"shape":"sphere","center":[10.5,0.2,0.5],"radius":0.2,"field":"density","operation":"add","value":1}],
+            "dt":0.03125,"sources":[],
             "domain":{"center":[10.5,4.5,0.5],"size":[21,9,1],"voxel_size":0.125}
         }))?;
         value["simulation"].as_object_mut().unwrap().remove("solvers");
-        // Seed one moving tile well away from the inlet. Discovery on the first
-        // tick sees the same velocities with and without a prior material signal.
+        // Seed one moving tile in clear air and vary its outbound momentum.
         let init = value["simulation"]["init"].as_array_mut().unwrap();
-        init.retain(|pass| pass != "gas_mark_inlet");
         init.push(json!("seed_flow"));
         value["programs"]["gas_prepare_support"]["source"] = json!(
             "struct Inputs { uint full_domain; }; void compute(ComputeContext c,Inputs i) {
@@ -1346,20 +1361,19 @@ void compute(ComputeContext tick, Inputs i) {
             }"
         );
         value["programs"]["seed_flow"] = json!({"schedule":"simulation","dispatch":512,
-            "source":"struct Inputs { uint activity; }; void compute(ComputeContext c,Inputs i) {
-                v_store(c.id.x,float3(.2,.001,0.));
-                if (c.id.x==0u) occupied_store(107u,i.activity);
+            "source":"struct Inputs { float speed; }; void compute(ComputeContext c,Inputs i) {
+                v_store(c.id.x,float3(i.speed,.001,0.));
             }"});
         value["materials"]["seed_flow"] = json!({"program":"seed_flow","inputs":{
-            "v":{"buffer":"gas_velocity"},"occupied":{"buffer":"gas_occupied"},"activity":0
+            "v":{"buffer":"gas_velocity"},"speed":0
         }});
-        for (activity, transport) in [(1,false),(2,true)] {
-            value["materials"]["seed_flow"]["inputs"]["activity"] = json!(activity);
+        for (speed, transport) in [(0.01,false),(0.2,true)] {
+            value["materials"]["seed_flow"]["inputs"]["speed"] = json!(speed);
             let samples = sample_columns(&r,&value,&[1],constants::SCENE_BUFFER_PAGE_BYTES,&["gas_page"])?;
             let page = &samples[0][0];
             assert_ne!(page[107],u32::MAX,"moving air was retired");
             assert_eq!(page[128],u32::MAX,"weak normal flow regenerated a pressure halo");
-            assert_eq!(page[108]!=u32::MAX,transport,"outward momentum with activity {activity}");
+            assert_eq!(page[108]!=u32::MAX,transport,"outward momentum at speed {speed}");
         }
         Ok(())
     }
@@ -1475,7 +1489,7 @@ void compute(ComputeContext tick, Inputs i) {
             let attrs = seed.install(pages);
             let mut compute = Compute::install(&r, &scene, base, Some(&attrs), &prepared, None,
                 &[], &[], &[], vork_time::Time::integer(24), 2., None, None, None,
-                &[], &Default::default())?.context("missing smoke simulation")?;
+                &[], Default::default(), &Default::default())?.context("missing smoke simulation")?;
             compute.checkpoint_store = disk_cache::Store::for_test(cache.path().to_owned());
             Ok(compute)
         };
@@ -1631,10 +1645,11 @@ void compute(ComputeContext tick, Inputs i) {
         let r = Renderer::new()?;
         // The Sizzle campfire's floor is y=0 and its cells are 0.025 m.
         for (label, slab_y, expected_warnings) in [
+            ("unobstructed", -0.1, 1),
             ("coplanar", -0.1, 1),
             ("crossing", -0.09375, 0),
         ] {
-            let request = json!({
+            let mut request = json!({
                 "scene":{"version":2,"nodes":[{"type":"camera","name":"camera"},{
                     "type":"mesh","name":"floor_slab",
                     "geometry":{"std":"box","size":[1.6,0.2,1.6]},
@@ -1643,26 +1658,44 @@ void compute(ComputeContext tick, Inputs i) {
                 "options":{"name":"fire","boundary":"open","dt":1.0/24.0,
                     "domain":{"center":[0.,1.,0.],"size":[1.2,2.,1.2],"voxel_size":0.025},
                     // Keep the campfire bed hugging the open floor (top at y = 0.05 m,
-                    // ~0.23 m wide) so open-floor ambient inflow cools it below ignition
-                    // while a floor-crossing slab seals y_min and restores ignition.
+                    // ~0.23 m wide). Ambient inflow cools this bed, but the heater
+                    // can still ignite individual cells before the floor is sealed.
                     "sources":[
                         {"shape":"sphere","center":[0.,-0.15,0.],"radius":0.2,"field":"density","operation":"add","value":24},
                         {"shape":"sphere","center":[0.,-0.15,0.],"radius":0.2,"field":"temperature","operation":"add","value":48000},
                         {"shape":"sphere","center":[0.,-0.15,0.],"radius":0.2,"field":"fuel","operation":"add","value":24}
                     ],"collider":["floor_slab"]}
             });
+            if label == "unobstructed" { request["options"]["collider"] = json!([]); }
             let notices = crate::warnings::Collector::quiet();
             let _scope = notices.enter();
-            let flame = wall_field(&r, &request, 72, "fire_flame")?;
+            let built = vork_std::sim::evaluate("smoke", &request.to_string())?;
+            let mut names = vec!["fire_fine_required", "fire_fine_flame"];
+            if label != "unobstructed" { names.extend(["fire_page", "fire_covered"]); }
+            let fields = wall_scene_fields(&r, &built["scene"], &[72], &names)?;
+            let active_cells = fields[0][0][0] as usize * 512;
+            let flame = &fields[0][1][..active_cells];
             let warning_count = notices.snapshot().iter()
                 .filter(|w| w.code == "smoke_fire_at_open_floor").count();
             let burning_cells = flame.iter().filter(|&&w| f32::from_bits(w) > 0.001).count();
             eprintln!("{label} slab: {warning_count} warning(s), {burning_cells} burning cells at 3 s");
             assert_eq!(warning_count, expected_warnings, "{label} slab");
-            if expected_warnings == 1 {
-                assert_eq!(burning_cells, 0, "{label} slab");
-            } else {
-                assert!(burning_cells > 0, "{label} slab should restore ignition");
+            // The warning reports ambient inflow through unburned fuel.
+            // Check the actual MAC face under the bed. The solver with no
+            // colliders uses a different CFL step, so its late-time flame
+            // population is not a reference for the collider solver.
+            if label != "unobstructed" {
+                let dims: [usize; 3] = serde_json::from_value(built["scene"]["buffers"]["fire_shape"]["data"][0].clone())?;
+                let (x, z) = (dims[0]/2, dims[2]/2);
+                let key = x/8 + dims[0].div_ceil(8) * dims[1].div_ceil(8) * (z/8);
+                let row = fields[0][2][key];
+                assert_ne!(row, u32::MAX, "missing campfire bed");
+                let cell = row as usize * 512 + x%8 + 64*(z%8);
+                let coverage = f32::from_bits(fields[0][3][3*cell+1]);
+                let sealed = slab_y + 0.1 > 0.;
+                let expected = if sealed { 1. } else { 0. };
+                assert!((coverage - expected).abs() < 1e-5, "{label} floor coverage {coverage}");
+                if sealed { assert!(burning_cells > 0, "sealed campfire failed to ignite"); }
             }
         }
         Ok(())
@@ -1769,15 +1802,19 @@ void compute(ComputeContext tick, Inputs i) {
     }
 
     fn rigid_scene() -> Result<Value> {
+        rigid_scene_with_shape(json!({"type":"box","size":[0.5,0.5,0.5]}))
+    }
+
+    fn rigid_scene_with_shape(shape: Value) -> Result<Value> {
         let request = json!({
             "scene":{"version":2,"nodes":[{"type":"camera","name":"camera"}],"geometry":{"piece":{"attributes":{
                 "POSITION":{"type":"vec3","data":[[0,0,0],[1,0,0],[0,1,0]]}}}}},
             "options":{"name":"rig","dt":(1.0 / 240.0),"gravity":[0,0,0],"body":[
-                {"geometry":"piece","shape":{"type":"box","size":[0.5,0.5,0.5]},
+                {"geometry":"piece","shape":shape,
                  "translation":[-0.3,0.1,0],"velocity":[8,0,0]},
-                {"geometry":"piece","shape":{"type":"box","size":[0.5,0.5,0.5]},
+                {"geometry":"piece","shape":shape,
                  "translation":[0.3,0,0]},
-                {"geometry":"piece","shape":{"type":"box","size":[0.5,0.5,0.5]},
+                {"geometry":"piece","shape":shape,
                  "translation":[0.8,0,0]}]}
         });
         Ok(vork_std::sim::evaluate("rigid", &request.to_string())?["scene"].clone())
@@ -2691,7 +2728,7 @@ void compute(ComputeContext tick, Inputs i) {
             let page_b = attrs.bindings[col_b].spans[0].page;
             assert_eq!(page_a != page_b, expect_split, "seed page split mismatch for ({col_a}={page_a}, {col_b}={page_b})");
             let compute = Compute::install(renderer, &scene, base, Some(&attrs), &prepared, None, &[], &[], &[],
-                vork_time::Time::integer(24), 2., None, None, None, &[], &Default::default())?.unwrap();
+                vork_time::Time::integer(24), 2., None, None, None, &[], Default::default(), &Default::default())?.unwrap();
             let sim = scene.simulation.as_ref().unwrap();
             let mut cursor = compute.cursor.lock().unwrap();
             contacts::GROW_PIPELINE_REBUILDS.set(0);
@@ -2769,7 +2806,7 @@ void compute(ComputeContext tick, Inputs i) {
         let (prepared, pages) = admit_seed(&r, &scene, base, &mut seed, &[], &Default::default(), |s| s.reserve(&r))?;
         let attrs = seed.install(pages);
         let compute = Compute::install(&r, &scene, base, Some(&attrs), &prepared, None, &[], &[], &[],
-            vork_time::Time::integer(24), 2., None, None, None, &[], &Default::default())?.unwrap();
+            vork_time::Time::integer(24), 2., None, None, None, &[], Default::default(), &Default::default())?.unwrap();
         let sim = scene.simulation.as_ref().unwrap();
         let grow = sim.repeats.iter().find_map(|rep| rep.grow.as_ref()).context("missing rigid grow")?;
         let history_ranges: BTreeSet<_> = compute.previous_state.ranges.iter()
@@ -3073,7 +3110,13 @@ void compute(ComputeContext tick, Inputs i) {
     #[ignore = "requires a real GPU and pinned Slang"]
     fn rigid_undersized_clip_arena_holds_certified_pose() -> Result<()> {
         let r = Renderer::new()?;
-        let mut scene = rigid_scene()?;
+        // Box pairs and face pairs with at most eight combined corners
+        // clip in registers. Opposing octagons require the scratch arena.
+        let vertices: Vec<_> = [-0.25, 0.25].into_iter().flat_map(|x| {
+            [[2,1],[1,2],[-1,2],[-2,1],[-2,-1],[-1,-2],[1,-2],[2,-1]]
+                .map(|[y,z]| [x, y as f64 / 8., z as f64 / 8.])
+        }).collect();
+        let mut scene = rigid_scene_with_shape(json!({"type":"convex_hull","vertices":vertices}))?;
         let grow = scene["simulation"]["repeats"][0]["grow"]["buffers"].as_array().unwrap().clone();
         for name in grow {
             let dim = &mut scene["buffers"][name.as_str().unwrap()]["dims"][0];
@@ -3088,7 +3131,7 @@ void compute(ComputeContext tick, Inputs i) {
             .context("missing undersized rigid clip diagnostic")?;
         assert_eq!(capacity.requested["storage"], "clip vertices per polygon");
         assert_eq!(capacity.requested["tick"], 0);
-        assert_eq!(capacity.requested["required"], 8);
+        assert_eq!(capacity.requested["required"], 16);
         assert_fields_close(&poses[1], &poses[0]);
         assert_fields_close(&poses[2], &poses[0]);
         Ok(())
@@ -4109,7 +4152,7 @@ void compute(ComputeContext ctx, Inputs inputs) {
         let mut mixed = scene(programs.clone(), base.clone())?;
         // Disable the fixed density-dependent downward acceleration to keep later ticks uniform.
         mixed["programs"]["gas_forces"]["source"] = json!(
-            "struct Inputs {float3 cell;float3 origin;uint sphere_count;float buoyancy;float swirl_size;float amplitude;uint temperature_gate;float threshold;float vorticity;}; void compute(ComputeContext c, Inputs i){v2_store(c.id.x,float3(0.));}"
+            "struct Inputs {float3 cell;float3 origin;uint sphere_count;float buoyancy;float swirl_size;float amplitude;uint temperature_gate;float threshold;float disturbance;float shredding;float viscosity;float vorticity;}; void compute(ComputeContext c, Inputs i){v2_store(c.id.x,float3(0.));}"
         );
         mixed["programs"]["gas_forces"]
             .as_object_mut()

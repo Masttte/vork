@@ -320,8 +320,7 @@ impl Plan {
         let direction = target - eye;
         ensure!(direction.length_squared() > super::constants::ORIENTATION_EPSILON,
             "node {:?}: target coincides with the node origin", node.name);
-        let direction = super::values::view_axis(eye, direction.normalize());
-        let up = if direction.dot(Vec3::Y).abs() > super::constants::ORIENTATION_UP_PARALLEL { Vec3::Z } else { Vec3::Y };
+        let frame_rotation = super::values::aim_frame(direction.normalize());
         // The aim replaces the parent's orientation and keeps its affine
         // stretch. Split the parent's linear map into an orthogonal frame,
         // from its X then Y columns, whose third axis carries the map's
@@ -356,7 +355,7 @@ impl Plan {
         };
         // Aim rotates the basis around the authored origin. Inverting a translated
         // view matrix would round that origin again, visibly moving distant cameras.
-        Ok(Mat4::from_translation(eye) * Mat4::look_to_rh(Vec3::ZERO, direction, up).transpose()
+        Ok(Mat4::from_translation(eye) * frame_rotation
             * Mat4::from_quat(glam::Quat::from_array(node.transform.resolved_rotation()).normalize() * correction)
             * Mat4::from_mat3(linear))
     }
@@ -374,6 +373,31 @@ mod tests {
         vork_scene::v2::from_test_value::<Vec<vork_scene::Node>>(value).unwrap().into_iter()
             .map(|node| EvalNode { camera: None, world: node.transform.matrix(), node, parent: None, dynamic: false, embedded: None }).collect()
     }
+    #[test]
+    fn animated_target_keeps_roll_across_near_vertical_threshold() {
+        let crossing = 0.00003201118_f32;
+        let before = f32::from_bits(crossing.to_bits() - 1);
+        let after = f32::from_bits(crossing.to_bits() + 1);
+        for parented in [false, true] {
+            let mut nodes = nodes(serde_json::json!([
+                {"type":"node","name":"parent"},
+                {"type":"node","name":"aim","target":"moving"},
+                {"type":"node","name":"moving"}
+            ]));
+            nodes[1].parent = parented.then_some(0);
+            let plan = Plan::compile(&mut nodes).unwrap();
+            let parent = Mat4::from_rotation_y(0.4) * Mat4::from_scale(Vec3::new(2., 3., 1.));
+            let world = if parented { parent } else { Mat4::IDENTITY };
+            for time in [after, 0., before, 0.001, crossing, after] {
+                let target = Vec3::new(0.045 - 0.06 * (time * 128.), 1., 0.);
+                let worlds = [parent, world, Mat4::from_translation(target)];
+                let aimed = plan.aim(1, world, &worlds, &nodes[1].node, |_| false).unwrap();
+                let radius = if parented { 2. } else { 1. };
+                assert!(aimed.transform_point3(Vec3::X).abs_diff_eq(Vec3::Z * radius, 1e-5));
+            }
+        }
+    }
+
     #[test]
     fn aim_preserves_parent_stretch_without_local_rotation_contamination() {
         let mut nodes = nodes(serde_json::json!([

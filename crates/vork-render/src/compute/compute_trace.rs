@@ -155,6 +155,7 @@ impl Queries {
         let (initial, ceiling) = (r.test_initial_candidate_allowance, r.test_candidate_allowance);
         #[cfg(not(test))]
         let (initial, ceiling) = (None, None);
+        frame.integrator[0] = u32::from(snapshot.has_hidden_colliders);
         frame.integrator[1] = crate::rt::candidate_allowance(0, initial, ceiling);
         let frame = init(&r.device, "compute query frame", bytemuck::bytes_of(&frame), wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST);
         let global=bind("compute query objects",&global_layout,&[entry(0,frame.as_entire_binding()),entry(1,snapshot.objects.as_entire_binding())]);
@@ -217,7 +218,6 @@ impl Queries {
             COMPUTE_TRACE_ARGS.to_vec()
         };
         if self.snapshot.has_curves { args.push("-DVORK_NATIVE_CURVES"); }
-        if self.snapshot.has_hidden_colliders { args.push("-DVORK_COMPUTE_HIDDEN_COLLIDERS"); }
         let include=prepared.origin.parent().unwrap_or(std::path::Path::new("."));let include=include.to_string_lossy();args.extend(["-I",include.as_ref()]);
         let compiler=vork_slang::Compiler::discover();
         let cache=|hash|store.path("slang-variant",1,hash);

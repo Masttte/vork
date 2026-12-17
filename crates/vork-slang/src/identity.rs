@@ -1254,9 +1254,9 @@ mod tests {
         let source="import helper; struct Inputs {}; import std.view; ViewResult view(ViewContext ctx, Inputs inputs){return finish_view(float3(value()),ctx,1.);}";
         let compiler=Compiler::discover();
         let result=compiler.capture_inputs(|compiler| {
-            compiler.compile_display(&Abi { aov_count: 0, context: Abi::spec_context(), closure: openpbr_fields() },source,&origin,"first")?;
+            compiler.compile_display(&Abi::openpbr(0),source,&origin,"first")?;
             fs::write(&helper,"public float value(){return 0.75;}")?;
-            compiler.compile_display(&Abi { aov_count: 0, context: Abi::spec_context(), closure: openpbr_fields() },source,&origin,"second")
+            compiler.compile_display(&Abi::openpbr(0),source,&origin,"second")
         });
         let error = format!("{:#}", result.unwrap_err());
         assert!(error.contains("changed during compilation"), "{error}");
@@ -1268,7 +1268,7 @@ mod tests {
     #[test]
     fn same_leaf_library_imports_replay_captured_source() -> Result<()> {
         let compiler = Compiler::discover();
-        let abi = Abi { aov_count: 0, context: Abi::spec_context(), closure: openpbr_fields() };
+        let abi = Abi::openpbr(0);
         let vork = abi.module();
         let modules = [
             ("vork", vork.as_str()),
@@ -1335,11 +1335,7 @@ mod tests {
         let helper = work.0.join("helper.slang");
         fs::write(&helper, "public float value(){return 0.25;}\n")?;
         let source = format!("import helper; {SOURCE}");
-        let abi = Abi {
-            aov_count: 0,
-            context: Abi::spec_context(),
-            closure: openpbr_fields(),
-        };
+        let abi = Abi::openpbr(0);
         let base = compiler.prepare_program(&abi, &source, &origin)?;
         let comment = compiler.prepare_program(
             &abi,
@@ -1486,11 +1482,7 @@ mod tests {
         let compiler = Compiler::discover();
         for target in ["spirv", "metal"] {
         let work = Workspace::new()?;
-        let abi = Abi {
-            aov_count: 0,
-            context: Abi::spec_context(),
-            closure: openpbr_fields(),
-        };
+        let abi = Abi::openpbr(0);
         let origin = work.0.join("material.slang");
         let material = "public float value(){return 0.25;}";
         let main = "import material; RWStructuredBuffer<float> result; [numthreads(1,1,1)] void main(uint3 id:SV_DispatchThreadID){result[id.x]=value();}";
@@ -1564,11 +1556,7 @@ mod tests {
         let leaf = work.0.join("leaf.slang");
         let origin = work.0.join("material.slang");
         let source = format!("import helper; {SOURCE}");
-        let abi = Abi {
-            aov_count: 0,
-            context: Abi::spec_context(),
-            closure: openpbr_fields(),
-        };
+        let abi = Abi::openpbr(0);
         let proof = compiler.prepare_program(&abi, &source, &origin)?;
         let main = "import helper; RWStructuredBuffer<float> result; [numthreads(1,1,1)] void main(uint3 id:SV_DispatchThreadID){result[id.x]=value();}";
         let include = work.0.display().to_string();
@@ -1637,7 +1625,7 @@ mod tests {
     #[test]
     fn bound_compute_identity_follows_relocated_import_contents() -> Result<()> {
         let compiler=Compiler::discover();
-        let abi=Abi {aov_count:0,context:Abi::spec_context(),closure:openpbr_fields()};
+        let abi=Abi::openpbr(0);
         let first=Workspace::new()?;
         let second=Workspace::new()?;
         let source="#include \"callback.slang\"\nstruct Inputs {}; void compute(ComputeContext c,Inputs i) { output_store(c.id.x,callback()); }";
@@ -1674,7 +1662,7 @@ mod tests {
         }
         assert_eq!(include_paths(Path::new("material.slang")), [PathBuf::from(".")]);
         let source = format!("import \"{relative}/helper.slang\"; {SOURCE}");
-        let abi = Abi { aov_count: 0, context: Abi::spec_context(), closure: openpbr_fields() };
+        let abi = Abi::openpbr(0);
         compiler.prepare_program(&abi, &source, Path::new("material.slang"))?;
         Ok(())
     }
@@ -1761,11 +1749,7 @@ mod tests {
         )?;
         let source = format!("import helper; {SOURCE}");
         let origin = work.0.join("material.slang");
-        let abi = Abi {
-            aov_count: 0,
-            context: Abi::spec_context(),
-            closure: openpbr_fields(),
-        };
+        let abi = Abi::openpbr(0);
         let prepared = compiler.prepare_program(&abi, &source, &origin)?;
         fs::write(
             work.0.join("helper.slang"),

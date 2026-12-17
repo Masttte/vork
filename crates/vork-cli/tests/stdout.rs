@@ -45,13 +45,14 @@ fn stdout_test_command(root: &std::path::Path) -> impl Fn(&[&str]) -> Command {
         std::fs::write(downloads.join(&name), archive).unwrap();
         std::fs::write(downloads.join("SHA256SUMS"), format!("{digest:x}  {name}\n")).unwrap();
 
-        // Seed the installation through setup, stopping before device discovery.
+        // Seed through setup, then fail device discovery with a valid but absent GPU index.
         let output = Command::new(&executable)
             .args(["setup", "--skip-warmup"])
-            .env("VORK_GPU", "invalid-test-selection")
+            .env("VORK_GPU", usize::MAX.to_string())
             .env("VORK_NO_UPDATE_NOTIFIER", "1")
             .env("VORK_DOWNLOAD_BASE", download_base.as_str())
             .output().unwrap();
+        assert_eq!(output.status.code(), Some(4), "{output:?}");
         assert!(matches!(vork_render::vdb_managed_helper(&executable), Ok(Some(_))), "{output:?}");
     }
     move |args| {
@@ -83,6 +84,17 @@ fn closed_consumers_terminate_successfully_without_panics() {
         let output = child.wait_with_output().unwrap();
         assert!(output.status.success(), "{args:?}: {output:?}");
         assert!(output.stderr.is_empty(), "{args:?}: {output:?}");
+    }
+    if vork_render::vdb_setup_platform().is_some() {
+        let binary = fixture.path().join(std::path::Path::new(env!("CARGO_BIN_EXE_vork")).file_name().unwrap());
+        let active = vork_render::vdb_managed_helper(&binary).unwrap().unwrap();
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let output = command(&["setup", "--skip-warmup"])
+            .env("VORK_DOWNLOAD_BASE", fixture.path().join("other-mirror"))
+            .stdout(writer).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(vork_render::vdb_managed_helper(&binary).unwrap(), Some(active));
     }
 }
 

@@ -908,12 +908,24 @@ fn run_command(command: Command, entry: std::time::SystemTime, start: std::time:
         // Supervise required checks even when warming is skipped.
         if !warmup_worker {
             if *usd && !*all { return setup_usd::install(); }
-            setup_vdb::install_for_setup()?;
             setup::bounded(*all, *skip_warmup, *verbose, *gpu, path_stage)?;
             // GPU setup never waits on the optional USD reader. An explicit
             // --usd still fails the command; --all alone only warns.
             if *usd { setup_usd::install()?; } else if *all { setup_usd::install_for_setup(); }
             return Ok(());
+        }
+        // Serialize Metal seed admission through archive verification inside
+        // the supervised worker so lock contention uses the personal budget.
+        #[cfg(target_os = "macos")]
+        let _archive_setup = if supervise::worker() && vork_render::disk_cache::disk_cache_enabled() {
+            setup::stage(setup::ARCHIVE_WAIT)?;
+            Some(setup_component::lock_install(&vork_render::disk_cache::cache_root().join("pipelines"))?)
+        } else {
+            None
+        };
+        if supervise::worker() {
+            setup::stage("checking OpenVDB converter")?;
+            setup_vdb::install_for_setup()?;
         }
         if !skip_warmup {
             vork_render::disk_cache::observe_entry_write_failures(setup::report_cache_failure);
@@ -1560,7 +1572,7 @@ mod help_tests {
         let mut camera = vork_render::CameraRecord::default();
         camera.k = Some([[0.; 3]; 3]);
         camera.dist = Some([0.;5]);
-        camera.orthographic = Some(vork_render::Orthographic { height: 1. });
+        camera.orthographic = Some(vork_render::Orthographic { height: 1., width: Some(2.) });
         let object = serde_json::to_value(camera).unwrap();
         let documented = include_str!("../../../docs/help/camera-json.md")
             .lines()

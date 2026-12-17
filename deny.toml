@@ -20,7 +20,7 @@ ignore = [
 
 [licenses]
 confidence-threshold = 0.8
-allow = ["MIT", "MIT-0", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Zlib", "0BSD", "CC0-1.0", "Unicode-3.0", "Unlicense", "LicenseRef-vork-Preview"]
+allow = ["MIT", "MIT-0", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Zlib", "0BSD", "CC0-1.0", "Unicode-3.0", "Unlicense"]
 
 # psm's build-time archive writer for the independent command stack. The full
 # Apache/LLVM exception text is included by scripts/generate-notice.

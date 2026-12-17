@@ -311,12 +311,13 @@ fn write_disk_bundle(
             format!("write temporary Slang stdlib bundle {}", tmp.display())
         });
     }
-    #[cfg(windows)]
-    if path.is_file() {
-        let _ = fs::remove_file(&path);
-    }
-    if let Err(error) = fs::rename(&tmp, &path) {
-        let _ = fs::remove_file(&tmp);
+    publish_disk_bundle(&tmp, &path)?;
+    Ok(path)
+}
+
+fn publish_disk_bundle(tmp: &Path, path: &Path) -> Result<()> {
+    if let Err(error) = fs::rename(tmp, path) {
+        let _ = fs::remove_file(tmp);
         return Err(error).with_context(|| {
             format!(
                 "publish Slang stdlib bundle from {} to {}",
@@ -325,7 +326,7 @@ fn write_disk_bundle(
             )
         });
     }
-    Ok(path)
+    Ok(())
 }
 
 fn compile_stdlib_bundle(
@@ -522,12 +523,48 @@ mod tests {
         }
     }
 
+    #[test]
+    fn competing_publishers_preserve_a_readable_bundle() -> Result<()> {
+        let dir = TempDir::new("competing-publishers")?;
+        let key = blake3::hash(b"shared key");
+        let path = disk_path(dir.path(), key);
+        fs::create_dir_all(path.parent().unwrap())?;
+        let first = path.with_extension("tmp-first");
+        let second = path.with_extension("tmp-second");
+        let blobs = BTreeMap::from([("vork.slang-module".to_owned(), vec![1, 2, 3])]);
+        let encoded = encode_bundle(key, &blobs);
+        fs::write(&first, &encoded)?;
+        fs::write(&second, &encoded)?;
+        publish_disk_bundle(&first, &path)?;
+
+        // Move the second staged file aside to force its replacement to fail.
+        let held = second.with_extension("held");
+        let _open_reader = fs::File::open(&path)?;
+        fs::rename(&second, &held)?;
+        assert!(publish_disk_bundle(&second, &path).is_err());
+        assert_eq!(validate_disk_bundle(dir.path(), key, None)?.blobs, blobs);
+        fs::rename(&held, &second)?;
+
+        let started = std::sync::Barrier::new(2);
+        // The reader opens the live name afresh for every lookup.
+        std::thread::scope(|readers| -> Result<()> {
+            let reader = readers.spawn(|| -> Result<()> {
+                started.wait();
+                for _ in 0..128 {
+                    assert_eq!(validate_disk_bundle(dir.path(), key, None)?.blobs, blobs);
+                }
+                Ok(())
+            });
+            started.wait();
+            publish_disk_bundle(&second, &path)?;
+            reader.join().unwrap()
+        })?;
+
+        Ok(())
+    }
+
     fn surface_abi() -> Abi {
-        Abi {
-            aov_count: 0,
-            context: Abi::spec_context(),
-            closure: openpbr_fields(),
-        }
+        Abi::openpbr(0)
     }
 
     fn bundle_keys(compiler: &Compiler, abi: &Abi) -> Result<(blake3::Hash, blake3::Hash)> {

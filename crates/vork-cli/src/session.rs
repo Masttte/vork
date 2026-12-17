@@ -2392,6 +2392,7 @@ mod loss_tests {
             assert_eq!(reply["kind"], "device");
             let message = reply["error"].as_str().unwrap();
             assert!(message.contains("the GPU stopped responding; this vork process cannot use it again"));
+            assert!(message.contains("run the command again as a new vork process") && !message.contains("resubmit"), "{message}");
             assert!(message.contains("Mac GPU unresponsive"));
             assert_eq!(message.contains("injected command buffer timeout"), index == 0);
         }

@@ -85,7 +85,10 @@ fn helper_digest(helper: &Path) -> Result<String> {
 }
 
 fn check_launch(helper: &Path) -> Result<()> {
-    let output = std::process::Command::new(helper)
+    let mut command = std::process::Command::new(helper);
+    #[cfg(target_os = "linux")]
+    crate::supervise::tie_to_parent(&mut command);
+    let output = command
         .arg("--version")
         .output()
         .with_context(|| format!("run {}", helper.display()))?;
@@ -209,10 +212,17 @@ fn setup_converter(
     }
     let result = match selection {
         Ok((source, version, key, helper)) => {
+            // A failed progress write ends setup before it changes the active selection.
+            output!("OpenVDB converter source: {}", source.label);
+            // The supervisor can stop this worker during either validation or installation.
+            let pending = VdbSetupState::Failed("OpenVDB converter selection incomplete".into());
+            if let Err(error) = record_state(executable, &pending) {
+                let _ = writeln!(io::stderr(), "warning: OpenVDB converter selection unchanged: {error:#}");
+                return Ok(());
+            }
             if installed(&helper) {
                 Ok((key, helper, false))
             } else {
-                output!("OpenVDB converter source: {}", source.label);
                 install(&helper, &source.base, version, platform).map(|()| (key, helper, true))
             }
         }
@@ -389,6 +399,42 @@ mod tests {
 
     const VERSION: &str = env!("CARGO_PKG_VERSION");
     const PLATFORM: &str = "linux-x64";
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn version_probe_stops_with_worker() -> Result<()> {
+        use std::process::Command;
+
+        const WORKER_HELPER: &str = "VORK_TEST_VERSION_PROBE";
+        if let Some(helper) = std::env::var_os(WORKER_HELPER) {
+            return check_launch(Path::new(&helper));
+        }
+
+        let work = tempfile::tempdir()?;
+        let helper = work.path().join("probe");
+        fs::write(&helper, "#!/bin/sh\nexec 9>lock\nflock -x 9 || exit 1\ntouch ready\nexec sleep 30\n")?;
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o755))?;
+        let mut worker = Command::new(std::env::current_exe()?)
+            .args(["--exact", "setup_vdb::tests::version_probe_stops_with_worker"])
+            .env(WORKER_HELPER, helper)
+            .current_dir(work.path())
+            .spawn()?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let ready = work.path().join("ready");
+        while !ready.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        worker.kill()?;
+        worker.wait()?;
+        ensure!(ready.exists(), "worker did not start the version probe");
+        // The probe holds this lock for its entire remaining lifetime.
+        let status = Command::new("flock")
+            .args(["-w", "2", "lock", "true"])
+            .current_dir(work.path())
+            .status()?;
+        ensure!(status.success(), "version probe survived its worker");
+        Ok(())
+    }
 
     #[test]
     fn unsupported_platform_leaves_path_fallback_available() -> Result<()> {

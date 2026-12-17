@@ -261,11 +261,23 @@ fn should_check_driver_trim(elapsed: std::time::Duration, available: Option<u64>
         || available.is_some_and(|room| room < DRIVER_TRIM_AVAILABLE_THRESHOLD)
 }
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+static TRIM_LOCK: Mutex<()> = Mutex::new(());
+
+/// Destroying checked sessions leaves pages in glibc arenas that overlap
+/// geometry assembly (about 190 MiB of peak anonymous memory on the shard
+/// workload). Return those pages before the next phase allocates its buffers.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub(crate) fn trim_after_sessions() {
+    let _guard = TRIM_LOCK.lock().unwrap();
+    // SAFETY: glibc synchronizes arena access. Serialize with driver trims.
+    unsafe { libc::malloc_trim(0); }
+}
+
 /// Reclaim freed glibc allocator pages across all arenas before they pile up
 /// across concurrent Vulkan driver compiles. Returns true if `malloc_trim(0)` ran.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 fn trim_glibc_arenas() -> bool {
-    static TRIM_LOCK: Mutex<()> = Mutex::new(());
     let _guard = TRIM_LOCK.lock().unwrap();
     // SAFETY: glibc synchronizes both the arena summary and trim.
     unsafe {

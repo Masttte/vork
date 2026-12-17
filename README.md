@@ -139,5 +139,5 @@ Start with `vork help` and use `vork help TOPIC --all` for the fields in a topic
 
 ## Licence
 
-Source-available and free during the research preview. [Licence](LICENSE) ·
+Open source under MIT OR Apache-2.0. [Licence](LICENSE) ·
 [Third-party notices](NOTICE). Example assets and renders retain their own licences.

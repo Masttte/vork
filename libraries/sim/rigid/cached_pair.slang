@@ -58,9 +58,3 @@ bool sameCachedRow(uint row, uint a, uint b, uint sa, uint sb) {
     return cached_a_load(row) == a && cached_b_load(row) == b;
 #endif
 }
-
-#ifndef RIGID_COMPOUND
-uint cachedPair(uint hint, uint a, uint b) {
-    return findPair(CachedPairRows(), cached_count_load(0), hint, uint2(a, b));
-}
-#endif

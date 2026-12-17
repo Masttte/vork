@@ -8,6 +8,7 @@ import hit_geometry;
 import stream;
 import curve_intersection;
 import vork_constants;
+import candidate_ray;
 
 public bool curve_geometry_record<G:IHitGeometry>(G g,uint instance,out uint record) {
     record=g.word(instance * REG_RAY_SLOT_WORDS + 2u);
@@ -64,7 +65,16 @@ void curve_cap_tangents<G:IHitGeometry>(G g, uint record, uint span_id, uint cap
     }
 }
 
-void load_cone_endpoints<G:IHitGeometry>(G g, uint buffer, uint primitive, out float4 start, out float4 end, out uint caps) {
+// Procedural queries can report even a point-sized box. A zero packed
+// count marks a strand break or unused posed slot, never a pair of keys.
+bool load_cone_endpoints<G:IHitGeometry>(G g, uint buffer, uint primitive, out float4 start, out float4 end, out uint caps, out uint meta_row, out uint packed) {
+    meta_row = g.load(buffer, 0u) + primitive * 2u;
+    packed = g.load(buffer, meta_row + 1u);
+    if (packed == 0u) {
+        start = end = float4(0.);
+        caps = 0u;
+        return false;
+    }
     let row = 4u + primitive * 4u;
     start = hit_vec4<G>(g, buffer, row);
     end = hit_vec4<G>(g, buffer, row + 4u);
@@ -73,6 +83,7 @@ void load_cone_endpoints<G:IHitGeometry>(G g, uint buffer, uint primitive, out f
     caps = ((sw >> 31u) & 1u) | (((ew >> 31u) & 1u) << 1u);
     start.w = asfloat(sw & 0x7fffffffu);
     end.w = asfloat(ew & 0x7fffffffu);
+    return true;
 }
 
 public CurveCrossings curve_procedural_crossings<G:IHitGeometry>(G g, uint record, uint primitive,
@@ -83,24 +94,21 @@ public CurveCrossings curve_procedural_crossings<G:IHitGeometry>(G g, uint recor
     let buffer = g.word(record + REG_HIT_CURVE_CONES);
     float4 start, end;
     uint caps;
-    load_cone_endpoints<G>(g, buffer, primitive, start, end, caps);
+    uint meta_row, packed;
+    if (!load_cone_endpoints<G>(g, buffer, primitive, start, end, caps, meta_row, packed)) return empty;
     CurveConeSetup setup;
     if (!curve_cone_setup(origin, direction, minimum, maximum, start, end, setup)) return empty;
-    uint meta_row = 0u;
     float3 root = float3(0.);
     float3 tip = float3(0.);
     if (caps != 0u) {
-        meta_row = g.load(buffer, 0u) + primitive * 2u;
         span_id = g.load(buffer, meta_row);
         curve_cap_tangents<G>(g, record, span_id, caps, root, tip);
     }
     var hit = curve_cone_crossings_prepared(setup, maximum, start, end, caps, root, tip);
     if (!(hit.first.distance < maximum)) return empty;
-    if (meta_row == 0u) {
-        meta_row = g.load(buffer, 0u) + primitive * 2u;
+    if (caps == 0u) {
         span_id = g.load(buffer, meta_row);
     }
-    let packed = g.load(buffer, meta_row + 1u);
     let count = float(packed & 0xfu);
     let step = float(packed >> 4u);
     let lo = step / count;
@@ -115,13 +123,13 @@ public bool curve_procedural_any_hit<G:IHitGeometry>(G g, uint record, uint prim
     let buffer = g.word(record + REG_HIT_CURVE_CONES);
     float4 start, end;
     uint caps;
-    load_cone_endpoints<G>(g, buffer, primitive, start, end, caps);
+    uint meta_row, packed;
+    if (!load_cone_endpoints<G>(g, buffer, primitive, start, end, caps, meta_row, packed)) return false;
     CurveConeSetup setup;
     if (!curve_cone_setup(origin, direction, minimum, maximum, start, end, setup)) return false;
     float3 root = float3(0.);
     float3 tip = float3(0.);
     if (caps != 0u) {
-        let meta_row = g.load(buffer, 0u) + primitive * 2u;
         let span_id = g.load(buffer, meta_row);
         curve_cap_tangents<G>(g, record, span_id, caps, root, tip);
     }
@@ -268,7 +276,10 @@ public bool curve_span_local_self_hit<G:IHitGeometry>(
     var cur_span = span;
     var t_start = hit_t;
     int walk_dir = 0;
-    for (uint step = 0u; step < 8u; ++step) {
+    // Each continuation advances one span in the same direction. Round up
+    // so reciprocal rounding cannot cut the walk short of the endpoint.
+    let span_limit = uint(ceil(1. / span.inverse_count));
+    for (uint step = 0u; step < span_limit; ++step) {
         var t = t_start;
         float3 deriv;
         var c = curve_center(cur_span, t, deriv);
@@ -397,8 +408,9 @@ public float3 curve_strand_origin<G:IHitGeometry>(RaytracingAccelerationStructur
         if(!curve_geometry_record<G>(g,q.CandidateInstanceIndex(),record)) continue;
         var span=q.CandidatePrimitiveIndex();
         let maximum=q.CommittedStatus()!=COMMITTED_NOTHING ? q.CommittedRayT() : ray.TMax;
-        let shape=curve_procedural_crossings<G>(g,record,q.CandidatePrimitiveIndex(),q.CandidateObjectRayOrigin(),
-            q.CandidateObjectRayDirection(),ray.TMin,maximum,span).first;
+        let object_ray=candidate_object_ray(q);
+        let shape=curve_procedural_crossings<G>(g,record,q.CandidatePrimitiveIndex(),object_ray.origin,
+            object_ray.direction,ray.TMin,maximum,span).first;
         if(shape.distance<maximum && g.load(g.word(record+REG_HIT_CURVE_SPANS),span*5u+2u)==strand)
             q.CommitProceduralPrimitiveHit(shape.distance);
     }
@@ -416,10 +428,10 @@ bool curve_procedural_interval<G:IHitGeometry>(G g, uint record, uint primitive,
     let buffer = g.word(record + REG_HIT_CURVE_CONES);
     float4 start, end;
     uint caps;
-    load_cone_endpoints<G>(g, buffer, primitive, start, end, caps);
+    uint meta_row, packed;
+    if (!load_cone_endpoints<G>(g, buffer, primitive, start, end, caps, meta_row, packed)) return false;
     CurveConeSetup setup;
     if (!curve_cone_setup_full(origin, direction, start, end, setup)) return false;
-    let meta_row = g.load(buffer, 0u) + primitive * 2u;
     span_id = g.load(buffer, meta_row);
     float3 root = float3(0.);
     float3 tip = float3(0.);
@@ -466,8 +478,9 @@ public float3 curve_raster_strand_origin<G:IHitGeometry>(RaytracingAccelerationS
             if (!curve_geometry_record<G>(g, q.CandidateInstanceIndex(), record)) continue;
             float t_enter, t_exit;
             uint span;
+            let object_ray = candidate_object_ray(q);
             if (!curve_procedural_interval<G>(g, record, q.CandidatePrimitiveIndex(),
-                    q.CandidateObjectRayOrigin(), q.CandidateObjectRayDirection(), t_enter, t_exit, span)) {
+                    object_ray.origin, object_ray.direction, t_enter, t_exit, span)) {
                 continue;
             }
             if (t_enter <= probe_t && t_exit >= 0.

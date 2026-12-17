@@ -407,11 +407,7 @@ struct CameraReflectionFields {RWStructuredBuffer<uint> buffers[REG_VISIBILITY_R
 }
 #[allow(dead_code)]
 pub fn prepared_camera_programs_source() -> String {
-    let abi = vork_slang::Abi {
-        aov_count: 0,
-        context: vork_slang::Abi::spec_context(),
-        closure: vork_slang::openpbr_fields(),
-    };
+    let abi = vork_slang::Abi::openpbr(0);
     let unpack = abi.unpack_sparse_closure_slang(
         "o.closure",
         "v.object",

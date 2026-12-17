@@ -156,7 +156,13 @@
             }
             // Cross the filter scale threshold within the existing sample
             // output format. Medium mean consumption has its own oracle below.
-            let installed=r.install(vork_scene::v2::from_test_value(input)?,&fixtures)?;
+            // Growing raster storage after submission drains the other slot.
+            // Reserve one shading evaluation per pixel and sample up front.
+            let mut options = crate::InstallOptions::default();
+            if !path {
+                options.reservations.shading_evaluations = 8 * 8 * 128;
+            }
+            let installed=r.install_with_options(vork_scene::v2::from_test_value(input)?,&fixtures,options)?;
             let mut slots=[installed.create_frame_slot(&r,ReadbackPrecision::Float)?,installed.create_frame_slot(&r,ReadbackPrecision::Float)?];
             let outputs=ReadbackOutputs {float:FloatOutputs {color:true,..Default::default()},..Default::default()};
             slots[0].submit_outputs(&installed,&r,0.,outputs)?;

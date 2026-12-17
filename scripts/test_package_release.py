@@ -63,7 +63,10 @@ from unittest.mock import patch
 popen = subprocess.Popen
 
 def launch(command, *args, **kwargs):
-    if Path(command[0]).name in {'vork', 'slangc'}:
+    if Path(command[0]).name == 'slangc':
+        version = Path(command[0]).read_bytes()[4:].decode()
+        command = [sys.executable, '-c', 'import sys; print(sys.argv[1], file=sys.stderr)', version]
+    elif Path(command[0]).name == 'vork':
         command = [sys.executable, *command]
     return popen(command, *args, **kwargs)
 
@@ -450,6 +453,24 @@ class ShaderEncoderTests(unittest.TestCase):
         self.assertEqual(self.workers(), 1)
         (self.proc / 'mountinfo').unlink()
         self.assertEqual(self.workers(), 1)
+
+
+class SlangPayloadTests(unittest.TestCase):
+    def test_wrapper_requires_matching_native_compiler_and_codegen(self):
+        from release_inventory import copy_slang, verify_slang
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            tool = root / 'slang/bin'
+            tool.mkdir(parents=True)
+            (tool / 'slangc').write_text('#!/bin/sh\nexit 0\n')
+            with self.assertRaisesRegex(ValueError, 'native'):
+                verify_slang(root, 'linux-x64')
+            for codegen in (None, b'mismatch', b'#!/bin/sh'):
+                if codegen:
+                    (tool / 'slangc.real').write_bytes(b'#!/bin/sh')
+                    (tool / 'slang-codegen').write_bytes(codegen)
+                with self.subTest(codegen=codegen), self.assertRaises(ValueError):
+                    copy_slang(root / 'slang', root / 'stage', 'linux-x64')
 
 
 class PackageReleaseTests(unittest.TestCase):
@@ -894,6 +915,8 @@ class PackageReleaseTests(unittest.TestCase):
                               f'    print(json.dumps({{"portable": {CATALOGUE.decode()!r}, "native_protocol": "v2"}}))\n'
                               '    sys.exit(0)\n'
                               'assert (Path(__file__).parent / "libraries/blender/filmic.exr").is_file()\n'
+                              'assert not list((Path(__file__).parent / "shaders").glob("*.slang-program-*.entry.xz"))\n'
+                              'assert not list((Path(__file__).parent / "shaders").glob("*.slang-closed-input-*.entry.xz"))\n'
                               'assert not list((Path(__file__).parent / "shaders").glob("*.metal-library-v1.entry.xz"))\n'
                               f'Path({str(binary.with_suffix(".args"))!r}).write_text(json.dumps(sys.argv[1:]))\n'
                               'for key, program in [("a", "ignored"), ("b", "test/fog"), ("b", "test/mist"), ("a", "ignored")]:\n'
@@ -915,6 +938,9 @@ class PackageReleaseTests(unittest.TestCase):
             (cache / (shader + '.xz')).write_bytes(lzma.compress(envelope(shader)))
             obsolete = 'b' * 64 + '.slang-variant-v1.entry'
             (cache / (obsolete + '.xz')).write_bytes(lzma.compress(envelope(obsolete)))
+            for kind in ('slang-program-v2', 'slang-closed-input-v1'):
+                proof = 'f' * 64 + '.' + kind + '.entry'
+                (cache / (proof + '.xz')).write_bytes(lzma.compress(envelope(proof)))
             old_metal = 'd' * 64 + '.metal-library-v1.entry'
             packaged_metal = 'e' * 64 + '.metal-library-v1.entry'
             (cache / (old_metal + '.xz')).write_bytes(lzma.compress(envelope(old_metal)))
@@ -1118,7 +1144,10 @@ class PackageReleaseTests(unittest.TestCase):
             })
             slang = root / 'slang'
             pin = json.loads((ROOT / 'dist/slang.json').read_text())['version']
-            write(slang / 'bin/slangc', f'import sys\nprint({pin!r}, file=sys.stderr)\n', True)
+            write(slang / 'bin/slangc', '#!/usr/bin/env python3\nimport slang_admission\n', True)
+            native = b'\x7fELF' + pin.encode()
+            write_executable(slang / 'bin/slangc.real', native)
+            write_executable(slang / 'bin/slang-codegen', native)
             for name in ['LICENSE', 'LICENSES/fixture', 'third-party-notices/fixture',
                          'lib/libslang-compiler.so.fixture', 'lib/libslang-glsl-module-fixture.so',
                          'lib/libslang-glslang-fixture.so', 'lib/slang-standard-module-fixture']:
@@ -1230,6 +1259,8 @@ class PackageReleaseTests(unittest.TestCase):
                     self.assertEqual(package.extractfile('shaders/pipeline-seeds/' + snapshot.name).read(),
                                      snapshot.read_bytes())
                 self.assertIn('vork-slang-filesystem', package.getnames())
+                self.assertEqual(package.extractfile('slang/bin/slangc').read(), native)
+                self.assertNotIn('slang/bin/slangc.real', package.getnames())
                 self.assertEqual(package.extractfile('vork-take-io').read(), helper_bytes)
                 self.assertEqual(package.getmember('vork-take-io').mode, 0o755)
                 self.assertIn('take-io/licenses/alembic.txt', package.getnames())

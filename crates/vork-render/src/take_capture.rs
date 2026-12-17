@@ -227,9 +227,33 @@ impl PendingField {
     }
 }
 
+/// Include the two poses bracketing every instant of this exposure.
+fn exposure_ticks(
+    sim: &vork_scene::v2::Simulation,
+    open: vork_time::Time,
+    close: vork_time::Time,
+) -> Result<std::ops::RangeInclusive<u32>> {
+    let floor = |time: vork_time::Time| crate::compute::simulation_tick(
+        sim, vork_time::Request::Exact(vork_time::exact::Germ::point(time.exact())),
+    );
+    let last = floor(close)?;
+    let at = vork_time::Request::Tick(last, sim.t0.clone(), sim.dt.clone()).exact()?;
+    Ok(floor(open)?..=last + u32::from(at.value() < &close.exact()))
+}
+
+#[test]
+fn rigid_exposure_covers_interior_ticks_and_leaves_dark_gaps() -> Result<()> {
+    let sim = serde_json::from_value(serde_json::json!({"t0":0,"dt":"1/60","seed":0,"state":[],"init":[],"steps":[]}))?;
+    let time = vork_time::Time::new;
+    assert_eq!(exposure_ticks(&sim, time(0, 1)?, time(7, 160)?)?, 0..=3);
+    assert_eq!(exposure_ticks(&sim, time(13, 160)?, time(27, 160)?)?, 4..=11);
+    assert_eq!(exposure_ticks(&sim, time(1, 4)?, time(1, 4)?)?, 15..=15);
+    Ok(())
+}
+
 impl InstalledScene {
     /// Publish the displayed implicit fields over the installed output clock.
-    fn publish_take(&mut self, renderer: &Renderer, path: &std::path::Path, every_tick: bool) -> Result<TakePublishResult> {
+    fn publish_take(self, renderer: &Renderer, path: &std::path::Path, every_tick: bool) -> Result<TakePublishResult> {
         use vork_take::{Array, Scalar, Topology, Writer};
         let fields: std::collections::BTreeSet<_> = self
             .draws
@@ -316,20 +340,22 @@ impl InstalledScene {
             .unwrap_or(std::path::Path::new("."));
         let mut writer = Writer::new(directory, generation.clone())?;
         let mut times = std::collections::BTreeSet::new();
+        let instances = self.take_instances.as_ref();
+        let has_rigid = instances.is_some_and(|c| !c.outputs.is_empty());
+        let mut instance_ticks = BTreeSet::new();
         let mut samples = self.animation.samples();
         for frame in 0..frames {
             let nominal = vork_time::Request::Frame(frame.try_into()?, rate);
             let instant = nominal.exact()?;
-            let insert = |at: &vork_time::exact::Rational,
-                          times: &mut std::collections::BTreeSet<_>|
-             -> Result<()> {
-                times.insert(vork_time::Time::new(
+            let time = |at: &vork_time::exact::Rational| -> Result<vork_time::Time> {
+                Ok(vork_time::Time::new(
                     at.numer().try_into()?,
                     at.denom().try_into()?,
-                )?);
-                Ok(())
+                )?)
             };
-            insert(instant.value(), &mut times)?;
+            let nominal_time = time(instant.value())?;
+            times.insert(nominal_time);
+            let (mut open, mut close) = (nominal_time, nominal_time);
             self.animation
                 .sample_shutter(nominal.numeric()?, &mut samples, &self.render);
             let shutter = samples
@@ -349,12 +375,16 @@ impl InstalledScene {
                         &vork_time::exact::Germ::point(endpoint),
                         self.camera,
                     )?;
-                    insert(endpoint.value(), &mut times)?;
+                    let endpoint = time(endpoint.value())?;
+                    times.insert(endpoint);
+                    open = open.min(endpoint);
+                    close = close.max(endpoint);
                 }
             }
+            if let Some(sim) = self.scene.simulation.as_ref().filter(|_| has_rigid && !every_tick) {
+                instance_ticks.extend(exposure_ticks(sim, open, close)?);
+            }
         }
-        let instances = self.take_instances.as_ref();
-        let has_rigid = instances.is_some_and(|c| !c.outputs.is_empty());
         let mut observers_guard = instances.map(|c| c.observers.lock().unwrap());
         if let Some(capture) = instances {
             if has_rigid {
@@ -368,7 +398,6 @@ impl InstalledScene {
         }
         let sim = self.scene.simulation.as_ref();
         let mut ticks = std::collections::BTreeSet::new();
-        let mut instance_ticks = std::collections::BTreeSet::new();
         let mut last_tick = 0;
         let request = |time: vork_time::Time| {
             vork_time::Request::Exact(vork_time::exact::Germ::point(time.exact()))
@@ -389,11 +418,6 @@ impl InstalledScene {
             }
             if has_rigid && !every_tick {
                 instance_ticks.extend([0, last_tick]);
-                for &time in &times {
-                    let tick = crate::compute::simulation_tick(sim, request(time))?;
-                    instance_ticks.insert(tick);
-                    if tick_time(tick)? < time { instance_ticks.insert(tick + 1); }
-                }
             }
             for tick in 0..=last_tick {
                 ticks.insert(tick_time(tick)?);
@@ -508,6 +532,9 @@ impl InstalledScene {
                     let clock = tick.map_or_else(String::new, |tick| format!("tick {tick}, "));
                     let error = error.context(format!("take publish refused at {clock}t={}s", time.as_f64()));
                     if let Some(end) = prefix_end {
+                        drop(observers_guard);
+                        drop(pending_instances);
+                        drop(self);
                         let prefix = path.with_extension(format!("partial-{generation}.vtake"));
                         if let Err(save) = writer.publish(&prefix) {
                             return Err(error.context(format!("could not save playable prefix: {save:#}")));
@@ -569,9 +596,7 @@ impl InstalledScene {
         }
         let rigid_uncertified = writer.rigid_uncertified().clone();
         let has_events = writer.has_event_sources();
-        writer.publish(path)?;
-        let events = has_events.then(|| vork_take::Reader::open(path, &generation).map(vork_take::EventStreams)).transpose()?;
-        if let Some(observers) = observers_guard.as_deref()
+        let summary = if let Some(observers) = observers_guard.as_deref()
             && !observers.is_empty()
         {
             let mut segments: Vec<(&str, String)> = observers
@@ -585,6 +610,18 @@ impl InstalledScene {
                 summary.push(';');
             }
             summary.pop();
+            Some(summary)
+        } else {
+            None
+        };
+        // The final deferred interval and observer summary are the last readers.
+        // Release staging and solver pages before sealing and reopening the take.
+        drop(observers_guard);
+        drop(pending_instances);
+        drop(self);
+        writer.publish(path)?;
+        let events = has_events.then(|| vork_take::Reader::open(path, &generation).map(vork_take::EventStreams)).transpose()?;
+        if let Some(summary) = summary {
             let _ = writeln!(std::io::stderr(), "{summary}");
         }
         Ok(TakePublishResult { generation, events, rigid_uncertified })

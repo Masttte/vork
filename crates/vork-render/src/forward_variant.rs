@@ -182,8 +182,14 @@ impl ForwardKey {
         let function = match self.stage {Stage::Controls => "transparent_controls", Stage::OpaqueControls => "controls"};
         // Primitive identity preserves averaging on one surface; pixel depth slopes join continuous creases.
         let (primitive, assign) = (", uint primitive : SV_PrimitiveID", "v.primitive=primitive;");
+        // Opaque controls compare against the prepass without writing depth.
+        // Reject occluded fragments before evaluating their material. Explicit
+        // depth producers must first compute the actual surface intersection.
+        let early_depth = if self.stage == Stage::OpaqueControls {
+            "#if !defined(VORK_IMPLICIT_CONTROLS) && !defined(VORK_SOFTWARE_RASTER)\n[earlydepthstencil]\n#endif\n"
+        } else { "" };
         let body = format!(
-            "import controls;\n#ifdef VORK_SOFTWARE_RASTER\nimport software_surface;\nimport frame;\nimport vork_constants;\n#define SOFTWARE_SAMPLE , float2 sample_position:SV_VulkanSamplePosition\n#else\n#define SOFTWARE_SAMPLE\n#endif\n[shader(\"fragment\")]\n\
+            "import controls;\n#ifdef VORK_SOFTWARE_RASTER\nimport software_surface;\nimport frame;\nimport vork_constants;\n#define SOFTWARE_SAMPLE , float2 sample_position:SV_VulkanSamplePosition\n#else\n#define SOFTWARE_SAMPLE\n#endif\n[shader(\"fragment\")]\n{early_depth}\
              Output {entry}(Varying v, bool front : SV_IsFrontFace{primitive} SOFTWARE_SAMPLE) {{{assign}\n#ifdef VORK_SOFTWARE_RASTER\nif ((objects[v.object].metadata.y&REG_OBJECT_IMPLICIT)==0u) v=software_surface(v.object,primitive,v.position,floor(v.position.xy)+sample_position,float2(0.));\n#endif\nreturn {function}<Key,{program}>(v,front);}}\n"
         );
         variant_module(self.features, false, false, false, programs, &body)

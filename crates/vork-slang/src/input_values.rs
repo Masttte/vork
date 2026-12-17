@@ -65,11 +65,7 @@ mod tests {
     #[test]
     #[ignore = "requires pinned Slang"]
     fn typed_initializers_use_compiled_expressions_and_enum_identity() -> Result<()> {
-        let abi = Abi {
-            aov_count: 0,
-            context: Abi::spec_context(),
-            closure: openpbr_fields(),
-        };
+        let abi = Abi::openpbr(0);
         let source = "import vork; float amount() {return 3.5;} enum Mode { First=17, Second=-3 }; struct Inputs { float value=amount(); float3 color=float3(.25,.5,.75); bool enabled=true; int signed_value=-7; uint large=4294967295u; Mode mode=Mode::Second; float zero; Image image; };";
         let values =
             Compiler::discover().input_defaults(&abi, source, Path::new("input-values.slang"))?;

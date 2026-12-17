@@ -4,12 +4,12 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "vork"
-version = "0.9.2"
+version = "0.9.3"
 requires-python = ">=3.11"
 description = "Scene types and Python SDK for the vork renderer"
 readme = "README.md"
 license-files = ["LICENSE"]
-license = "LicenseRef-vork-Preview"
+license = "MIT OR Apache-2.0"
 keywords = ["3d", "rendering", "vfx", "motion-graphics", "animation", "video", "gpu", "ray-tracing", "ai-agents"]
 
 [project.urls]

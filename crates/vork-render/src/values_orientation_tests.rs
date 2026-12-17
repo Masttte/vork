@@ -34,6 +34,17 @@
     }
 
     #[test]
+    fn world_up_aim_retains_azimuth_until_the_exact_pole() {
+        for vertical in [Vec3::Y, Vec3::NEG_Y] {
+            let near = aim_frame(vertical + Vec3::new(3e-30, 0., 4e-30));
+            assert!(near.x_axis.truncate().abs_diff_eq(Vec3::new(-0.8, 0., 0.6), 1e-6));
+            let pole = aim_frame(vertical);
+            assert_eq!(pole.transform_vector3(Vec3::NEG_Z), vertical);
+            assert_eq!(pole.transform_vector3(Vec3::Y), Vec3::Z);
+        }
+    }
+
+    #[test]
     fn rounded_view_axis_keeps_unit_length_when_only_magnitude_is_quantized() {
         let direction = Vec3::ONE.normalize();
         let eye = Vec3::splat(1_048_576.);

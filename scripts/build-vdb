@@ -314,7 +314,7 @@ def package(output_dir, target, prefix, trees, kind):
         components.append(dict(name=name, version=version, license=license, linkage=linkage,
                                notices=sorted(files), source=source))
 
-    add_component(program, version, 'LicenseRef-vork-Preview', 'executable source',
+    add_component(program, version, 'MIT OR Apache-2.0', 'executable source',
                   {'vork-LICENSE.txt': ROOT / 'LICENSE'}, f'tools/{kind}')
     add_component('LZ4', '1.9.4', 'BSD-2-Clause', 'static via Blosc',
                   source_files('blosc', 'LICENSES/LZ4.txt'), 'c-blosc source archive')

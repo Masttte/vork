@@ -1,12 +1,10 @@
-"""Stdlib-only 8-bit PNG reader/writer and pixel comparison helpers for CLI tests."""
+"""Pixel comparisons and PNG fixtures for CLI picture tests."""
 import math
 from pathlib import Path
-import struct
-import zlib
+import sys
 
-PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
-_COLOR_CHANNELS = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}
-
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "scripts"))
+from render_png import decode_png_rgba, write_png
 
 class RgbaImage:
     """In-memory 8-bit RGBA image backed by tightly packed row-major bytes."""
@@ -51,214 +49,12 @@ class RgbaImage:
         return b"".join(values[y * width + x0 : y * width + x1] for y in range(y0, y1))
 
 
-def _paeth(a: int, b: int, c: int) -> int:
-    p = a + b - c
-    pa = abs(p - a)
-    pb = abs(p - b)
-    pc = abs(p - c)
-    if pa <= pb and pa <= pc:
-        return a
-    if pb <= pc:
-        return b
-    return c
-
-
-def _unfilter_scanlines(raw: bytes, width: int, height: int, bpp: int) -> bytes:
-    row_bytes = width * bpp
-    expected = height * (1 + row_bytes)
-    if len(raw) != expected:
-        raise ValueError(f"expected {expected} decompressed PNG bytes, got {len(raw)}")
-    out = bytearray(height * row_bytes)
-    prev = bytes(row_bytes)
-    pos = 0
-    for y in range(height):
-        filter_type = raw[pos]
-        pos += 1
-        row_in = raw[pos : pos + row_bytes]
-        pos += row_bytes
-        row_out = bytearray(row_bytes)
-        if filter_type == 0:
-            row_out[:] = row_in
-        elif filter_type == 1:
-            for i in range(row_bytes):
-                left = row_out[i - bpp] if i >= bpp else 0
-                row_out[i] = (row_in[i] + left) & 0xFF
-        elif filter_type == 2:
-            for i in range(row_bytes):
-                row_out[i] = (row_in[i] + prev[i]) & 0xFF
-        elif filter_type == 3:
-            for i in range(row_bytes):
-                left = row_out[i - bpp] if i >= bpp else 0
-                row_out[i] = (row_in[i] + ((left + prev[i]) >> 1)) & 0xFF
-        elif filter_type == 4:
-            for i in range(row_bytes):
-                left = row_out[i - bpp] if i >= bpp else 0
-                up = prev[i]
-                up_left = prev[i - bpp] if i >= bpp else 0
-                row_out[i] = (row_in[i] + _paeth(left, up, up_left)) & 0xFF
-        else:
-            raise ValueError(f"unsupported PNG filter type {filter_type}")
-        start = y * row_bytes
-        out[start : start + row_bytes] = row_out
-        prev = row_out
-    return bytes(out)
-
-
-def _to_rgba(
-    pixels: bytes,
-    width: int,
-    height: int,
-    color_type: int,
-    palette: bytes | None,
-    transparency: bytes | None,
-) -> bytes:
-    count = width * height
-    if color_type == 6:
-        return pixels
-    out = bytearray(count * 4)
-    if color_type == 2:
-        key = struct.unpack(">HHH", transparency) if transparency and len(transparency) == 6 else None
-        for i in range(count):
-            r = pixels[3 * i]
-            g = pixels[3 * i + 1]
-            b = pixels[3 * i + 2]
-            a = 0 if key is not None and (r, g, b) == key else 255
-            out[4 * i : 4 * i + 4] = bytes((r, g, b, a))
-        return bytes(out)
-    if color_type == 0:
-        key = struct.unpack(">H", transparency)[0] if transparency and len(transparency) == 2 else None
-        for i in range(count):
-            g = pixels[i]
-            a = 0 if key is not None and g == key else 255
-            out[4 * i : 4 * i + 4] = bytes((g, g, g, a))
-        return bytes(out)
-    if color_type == 4:
-        for i in range(count):
-            g = pixels[2 * i]
-            a = pixels[2 * i + 1]
-            out[4 * i : 4 * i + 4] = bytes((g, g, g, a))
-        return bytes(out)
-    if color_type == 3:
-        if palette is None or len(palette) % 3 != 0:
-            raise ValueError("indexed PNG missing valid PLTE chunk")
-        entries = len(palette) // 3
-        for i in range(count):
-            idx = pixels[i]
-            if idx >= entries:
-                raise ValueError(f"palette index {idx} out of range ({entries} entries)")
-            r = palette[3 * idx]
-            g = palette[3 * idx + 1]
-            b = palette[3 * idx + 2]
-            a = transparency[idx] if transparency and idx < len(transparency) else 255
-            out[4 * i : 4 * i + 4] = bytes((r, g, b, a))
-        return bytes(out)
-    raise ValueError(f"unsupported PNG color type {color_type}")
-
-
 def decode_png(data: bytes) -> RgbaImage:
-    """Decode an 8-bit non-interlaced PNG byte stream into an RgbaImage."""
-    if not data.startswith(PNG_SIGNATURE):
-        raise ValueError("input does not start with PNG signature")
-    pos = len(PNG_SIGNATURE)
-    ihdr = None
-    palette = None
-    transparency = None
-    idat_parts = []
-    saw_iend = False
-    while pos < len(data):
-        if pos + 12 > len(data):
-            raise ValueError("truncated PNG chunk header")
-        length, kind = struct.unpack_from(">I4s", data, pos)
-        pos += 8
-        if pos + length + 4 > len(data):
-            raise ValueError(f"truncated PNG chunk {kind!r}")
-        payload = data[pos : pos + length]
-        pos += length
-        (expected_crc,) = struct.unpack_from(">I", data, pos)
-        pos += 4
-        actual_crc = zlib.crc32(kind + payload) & 0xFFFFFFFF
-        if actual_crc != expected_crc:
-            raise ValueError(f"PNG CRC mismatch in chunk {kind!r}")
-        if kind == b"IHDR":
-            if ihdr is not None or length != 13:
-                raise ValueError("invalid PNG IHDR chunk")
-            ihdr = struct.unpack(">IIBBBBB", payload)
-        elif kind == b"PLTE":
-            palette = payload
-        elif kind == b"tRNS":
-            transparency = payload
-        elif kind == b"IDAT":
-            idat_parts.append(payload)
-        elif kind == b"IEND":
-            saw_iend = True
-            break
-    if ihdr is None or not saw_iend:
-        raise ValueError("PNG missing IHDR or IEND chunk")
-    width, height, bit_depth, color_type, compression, filter_method, interlace = ihdr
-    if bit_depth != 8:
-        raise ValueError(f"unsupported PNG bit depth {bit_depth} (expected 8)")
-    if color_type not in _COLOR_CHANNELS:
-        raise ValueError(f"unsupported PNG color type {color_type}")
-    if compression != 0 or filter_method != 0 or interlace != 0:
-        raise ValueError(
-            f"unsupported PNG encoding (compression={compression}, filter={filter_method}, interlace={interlace})"
-        )
-    raw = zlib.decompress(b"".join(idat_parts))
-    unfiltered = _unfilter_scanlines(raw, width, height, _COLOR_CHANNELS[color_type])
-    rgba = _to_rgba(unfiltered, width, height, color_type, palette, transparency)
-    return RgbaImage(width, height, rgba)
+    return RgbaImage(*decode_png_rgba(data))
 
 
 def read_png(path: str | Path) -> RgbaImage:
     return decode_png(Path(path).read_bytes())
-
-
-def _png_chunk(kind: bytes, payload: bytes) -> bytes:
-    return struct.pack(">I", len(payload)) + kind + payload + struct.pack(">I", zlib.crc32(kind + payload) & 0xFFFFFFFF)
-
-
-def encode_png(width: int, height: int, channels: bytes, *, color_type: int, filter_type: int = 0) -> bytes:
-    """Encode 8-bit tightly packed scanlines as PNG with the requested filter type (0..4)."""
-    if color_type not in (0, 2, 4, 6):
-        raise ValueError(f"unsupported color type {color_type}")
-    bpp = _COLOR_CHANNELS[color_type]
-    row_bytes = width * bpp
-    if len(channels) != height * row_bytes:
-        raise ValueError(f"expected {height * row_bytes} pixel bytes, got {len(channels)}")
-    filtered = bytearray()
-    prev = bytes(row_bytes)
-    for y in range(height):
-        row = channels[y * row_bytes : (y + 1) * row_bytes]
-        filtered.append(filter_type)
-        if filter_type == 0:
-            filtered.extend(row)
-        elif filter_type == 1:
-            for i in range(row_bytes):
-                left = row[i - bpp] if i >= bpp else 0
-                filtered.append((row[i] - left) & 0xFF)
-        elif filter_type == 2:
-            for i in range(row_bytes):
-                filtered.append((row[i] - prev[i]) & 0xFF)
-        elif filter_type == 3:
-            for i in range(row_bytes):
-                left = row[i - bpp] if i >= bpp else 0
-                filtered.append((row[i] - ((left + prev[i]) >> 1)) & 0xFF)
-        elif filter_type == 4:
-            for i in range(row_bytes):
-                left = row[i - bpp] if i >= bpp else 0
-                up = prev[i]
-                up_left = prev[i - bpp] if i >= bpp else 0
-                filtered.append((row[i] - _paeth(left, up, up_left)) & 0xFF)
-        else:
-            raise ValueError(f"unsupported PNG filter type {filter_type}")
-        prev = row
-    ihdr = struct.pack(">IIBBBBB", width, height, 8, color_type, 0, 0, 0)
-    return (
-        PNG_SIGNATURE
-        + _png_chunk(b"IHDR", ihdr)
-        + _png_chunk(b"IDAT", zlib.compress(bytes(filtered)))
-        + _png_chunk(b"IEND", b"")
-    )
 
 
 def write_rgb_png(path: str | Path, width: int, height: int, pixels) -> None:
@@ -270,7 +66,7 @@ def write_rgb_png(path: str | Path, width: int, height: int, pixels) -> None:
         for r, g, b in pixels:
             buf.extend((r, g, b))
         rgb = bytes(buf)
-    Path(path).write_bytes(encode_png(width, height, rgb, color_type=2))
+    write_png(path, width, height, rgb)
 
 
 def rgb_channel_rms(first: RgbaImage, second: RgbaImage) -> tuple[float, float, float]:
@@ -309,9 +105,74 @@ def count_dominant_channel(image: RgbaImage, index: int, threshold: int) -> int:
 
 if __name__ == "__main__":
     import importlib
-    import sys
+    import struct
+    import zlib
     import tempfile
     import unittest
+
+    PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+    _COLOR_CHANNELS = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}
+
+
+    def _paeth(a: int, b: int, c: int) -> int:
+        p = a + b - c
+        pa = abs(p - a)
+        pb = abs(p - b)
+        pc = abs(p - c)
+        if pa <= pb and pa <= pc:
+            return a
+        if pb <= pc:
+            return b
+        return c
+
+
+    def _png_chunk(kind: bytes, payload: bytes) -> bytes:
+        return struct.pack(">I", len(payload)) + kind + payload + struct.pack(">I", zlib.crc32(kind + payload) & 0xFFFFFFFF)
+
+
+    def encode_png(width: int, height: int, channels: bytes, *, color_type: int, filter_type: int = 0) -> bytes:
+        """Encode 8-bit tightly packed scanlines as PNG with the requested filter type (0..4)."""
+        if color_type not in (0, 2, 4, 6):
+            raise ValueError(f"unsupported color type {color_type}")
+        bpp = _COLOR_CHANNELS[color_type]
+        row_bytes = width * bpp
+        if len(channels) != height * row_bytes:
+            raise ValueError(f"expected {height * row_bytes} pixel bytes, got {len(channels)}")
+        filtered = bytearray()
+        prev = bytes(row_bytes)
+        for y in range(height):
+            row = channels[y * row_bytes : (y + 1) * row_bytes]
+            filtered.append(filter_type)
+            if filter_type == 0:
+                filtered.extend(row)
+            elif filter_type == 1:
+                for i in range(row_bytes):
+                    left = row[i - bpp] if i >= bpp else 0
+                    filtered.append((row[i] - left) & 0xFF)
+            elif filter_type == 2:
+                for i in range(row_bytes):
+                    filtered.append((row[i] - prev[i]) & 0xFF)
+            elif filter_type == 3:
+                for i in range(row_bytes):
+                    left = row[i - bpp] if i >= bpp else 0
+                    filtered.append((row[i] - ((left + prev[i]) >> 1)) & 0xFF)
+            elif filter_type == 4:
+                for i in range(row_bytes):
+                    left = row[i - bpp] if i >= bpp else 0
+                    up = prev[i]
+                    up_left = prev[i - bpp] if i >= bpp else 0
+                    filtered.append((row[i] - _paeth(left, up, up_left)) & 0xFF)
+            else:
+                raise ValueError(f"unsupported PNG filter type {filter_type}")
+            prev = row
+        ihdr = struct.pack(">IIBBBBB", width, height, 8, color_type, 0, 0, 0)
+        return (
+            PNG_SIGNATURE
+            + _png_chunk(b"IHDR", ihdr)
+            + _png_chunk(b"IDAT", zlib.compress(bytes(filtered)))
+            + _png_chunk(b"IEND", b"")
+        )
+
 
     class _BlockPil:
         def find_spec(self, fullname, path=None, target=None):
@@ -381,6 +242,14 @@ if __name__ == "__main__":
                 self.assertEqual(rms[2], 0.0)
                 self.assertEqual(img.channel_extrema(3), (255, 255))
                 self.assertEqual(img.crop_channel(1, (1, 0, 2, 1)), bytes([255]))
+
+        def test_rejects_trailing_bytes_after_iend(self):
+            with tempfile.TemporaryDirectory() as folder:
+                path = Path(folder) / "trailing.png"
+                write_rgb_png(path, 1, 1, b"abc")
+                path.write_bytes(path.read_bytes() + b"x")
+                with self.assertRaisesRegex(ValueError, "IEND"):
+                    read_png(path)
 
         def test_rejects_bad_crc(self):
             blob = bytearray(encode_png(1, 1, bytes([1, 2, 3]), color_type=2))

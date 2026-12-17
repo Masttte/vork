@@ -1,3 +1,4 @@
+import candidate_ray;
 // Metal's cubic curve parameter is available only with the curve_data query
 // tag. Vork's triangle-only stages retain Slang's ordinary RayQuery.
 __target_intrinsic(metal, VorkCurveQuery)
@@ -76,4 +77,12 @@ public struct MetalCurveQuery {
     [mutating] public void CommitNonOpaqueTriangleHit() { __intrinsic_asm "$0->commit_triangle_intersection()"; }
     [mutating] public void CommitProceduralPrimitiveHit(float t) { __intrinsic_asm "$0->commit_bounding_box_intersection($1)"; }
     [mutating] public float CandidateTriangleRayT() { __intrinsic_asm "$0->get_candidate_triangle_distance()"; }
+}
+
+// Metal reports the candidate's object-space ray natively.
+public CandidateObjectRay candidate_object_ray(inout MetalCurveQuery query) {
+    CandidateObjectRay ray;
+    ray.origin = query.CandidateObjectRayOrigin();
+    ray.direction = query.CandidateObjectRayDirection();
+    return ray;
 }

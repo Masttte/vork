@@ -21,10 +21,13 @@ void processPair(float tickDuration, uint row, Inputs inputs) {
     cached_normal_store(row, normal_load(row));
     cached_axes_store(row, uint3(asuint(separation_load(row)), feature_a_load(row), feature_b_load(row)));
     cached_constraint_count_store(row, contact_count_load(row));
-    uint contacts = speculative_load(row) != 1 ? contact_count_load(row) : 0;
+    uint mode = speculative_load(row);
+    uint onset = impact_onset_load(row);
+    bool impact = onset != 0 && mode == 0;
+    uint contacts = mode != 1 ? contact_count_load(row) : 0;
     cached_contacts_store(row, contacts);
     if (contacts == 0) return;
-    if (impact_onset_load(row)!=0 && speculative_load(row)==0) {
+    if (impact) {
         uint a=pair_a_load(row), b=pair_b_load(row);
         float3 n=normal_load(row), impulse=float3(0.), point=float3(0.);
         float weight=0., peak=0.;
@@ -41,7 +44,7 @@ void processPair(float tickDuration, uint row, Inputs inputs) {
             recordRigidEvent(a,b,0,tickDuration-local_left_load(a),point/weight,n,impulse,float3(0.),b,peak);
         }
     }
-    bool retained = speculative_load(row)==2;
+    bool retained = mode == 2;
     cached_patch_kind_store(row,retained ? patch_kind_load(row) : witness_kind_load(row));
     cached_patch_normal_store(row,retained ? patch_normal_load(row) : normal_load(row));
     uint a = pair_a_load(row), b = pair_b_load(row);
@@ -52,8 +55,11 @@ void processPair(float tickDuration, uint row, Inputs inputs) {
         cached_local_b_store(slot, retained ? anchor_b_load(slot) : rotateAnchor(float4(-qb.xyz, qb.w), anchor_b_load(slot) - pairCentre(pose, b)));
         cached_feature_in_store(slot, feature_in_load(slot));
         cached_feature_out_store(slot, feature_out_load(slot));
-        cached_normal_impulse_store(slot, normal_impulse_load(slot));
-        cached_tangent_impulse_store(slot, tangent_impulse_load(slot));
+        // A rebound target is transient. A zero-speed constraint can still
+        // carry compression after onset, so keep its support estimate.
+        bool rebound = impact && (onset & (2u << j)) != 0;
+        cached_normal_impulse_store(slot, rebound ? 0. : normal_impulse_load(slot));
+        cached_tangent_impulse_store(slot, rebound ? float3(0.) : tangent_impulse_load(slot));
     }
 }
 

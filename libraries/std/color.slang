@@ -106,22 +106,28 @@ public float4 color_ramp<let N:int>(float factor,RampStop stops[N],
         return clamp((2.*t3-3.*t2+1.)*a+(t3-2.*t2+t)*m0+(-2.*t3+3.*t2)*b+(t3-t2)*m1,lo,hi);
     }
     if(factor<stops[0].position) return stops[0].color;
-    int i=0;
-    for(int j=1;j<N;j++) if(factor>=stops[j].position) i=j;
-    if(i==N-1 || int(interpolation) == int(RampInterpolation.Constant)) return stops[i].color;
-    float width=stops[i+1].position-stops[i].position;
-    float t=width>0.?(factor-stops[i].position)/width:0.;
-    if(int(interpolation) == int(RampInterpolation.Ease)) t=t*t*(3.-2.*t);
-    float4 a=stops[i].color,b=stops[i+1].color;
-    if(int(mode) != int(RampColorMode.RGB)) {
-        a.xyz=int(mode) == int(RampColorMode.HSV)?color_to_hsv(a.xyz):color_to_hsl(a.xyz);
-        b.xyz=int(mode) == int(RampColorMode.HSV)?color_to_hsv(b.xyz):color_to_hsl(b.xyz);
-        b.x=ramp_hue(a.x,b.x,hue);
-        float4 result=lerp(a,b,t);
-        result.xyz=int(mode) == int(RampColorMode.HSV)?color_from_hsv(result.xyz):color_from_hsl(result.xyz);
-        return result;
+    // Interpolate while the neighboring stops are known together. At a
+    // repeated position, advance to the last stop at that position.
+    for(int j=1;j<N;j++) {
+        if(factor>=stops[j].position) continue;
+        if(int(interpolation) == int(RampInterpolation.Constant)) return stops[j-1].color;
+        float width=stops[j].position-stops[j-1].position;
+        // This segment interpolates only between its two stops. Keep that
+        // invariant explicit even when the factor has only an interval bound.
+        float t=width>0.?saturate((factor-stops[j-1].position)/width):0.;
+        if(int(interpolation) == int(RampInterpolation.Ease)) t=t*t*(3.-2.*t);
+        float4 a=stops[j-1].color,b=stops[j].color;
+        if(int(mode) != int(RampColorMode.RGB)) {
+            a.xyz=int(mode) == int(RampColorMode.HSV)?color_to_hsv(a.xyz):color_to_hsl(a.xyz);
+            b.xyz=int(mode) == int(RampColorMode.HSV)?color_to_hsv(b.xyz):color_to_hsl(b.xyz);
+            b.x=ramp_hue(a.x,b.x,hue);
+            float4 result=lerp(a,b,t);
+            result.xyz=int(mode) == int(RampColorMode.HSV)?color_from_hsv(result.xyz):color_from_hsl(result.xyz);
+            return result;
+        }
+        return lerp(a,b,t);
     }
-    return lerp(a,b,t);
+    return stops[N-1].color;
 }
 
 // Blender Mix Color blend modes and Float Curve, independently implemented from

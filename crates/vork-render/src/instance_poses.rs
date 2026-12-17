@@ -117,6 +117,13 @@ impl Plan {
         })
     }
 
+    /// Objects expanded from one shared pose; members are stored in pose order.
+    pub fn pose_members(&self, pose: usize) -> impl Iterator<Item = usize> + '_ {
+        let start = self.members.partition_point(|&(_, p)| (p as usize) < pose);
+        let end = self.members.partition_point(|&(_, p)| (p as usize) <= pose);
+        self.members[start..end].iter().map(|&(object, _)| object as usize)
+    }
+
     pub fn slot(&self, r: &Renderer, objects: &wgpu::Buffer) -> Slot {
         let values = vec![Pose::zeroed(); self.pose_count];
         let buffer = init(

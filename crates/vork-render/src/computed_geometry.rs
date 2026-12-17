@@ -833,6 +833,7 @@ pub(crate) fn prepare_exposure(
     samples: &[vork_time::Request], previous: &[vork_time::Request], shutter_open: vork_time::Request,
     placement: bool, retain_checkpoint: bool,
     checkpoint: &mut Option<compute::Checkpoint>,
+    mut capture: impl FnMut(&mut wgpu::CommandEncoder, &compute::Cursor, &compute::ComputeTimeKey) -> Result<()>,
 ) -> Result<bool> {
     #[cfg(test)]
     if compute.cursor.lock().unwrap().test_legacy_shutter { return Ok(false); }
@@ -844,8 +845,6 @@ pub(crate) fn prepare_exposure(
     let keys = samples.iter().map(|time| compute.request_key(time)).collect::<Result<BTreeSet<_>>>()?;
     let placement_keys = previous.iter().filter(|_| placement)
         .map(|time| compute.request_key(time)).collect::<Result<BTreeSet<_>>>()?;
-    if !compute.has_exposure_outputs() { return Ok(false); }
-
     let geometry = frames.iter().zip(&s.computed_geometry)
         .filter_map(|(frame, mesh)| frame.as_ref().zip(mesh.as_ref())).collect::<Vec<_>>();
     // History is needed on either execution path. Reserve the missing buffers
@@ -888,7 +887,10 @@ pub(crate) fn prepare_exposure(
             crate::command_finish::Segments::submit(&r.queue, std::mem::replace(encoder, next));
         })?;
         if checkpoint.is_none() { *checkpoint = saved; }
-        if current { compute.save_exposure_sample(&mut encoder, &exposure, &key); }
+        if current {
+            compute.save_exposure_sample(&mut encoder, &exposure, &key);
+            capture(&mut encoder, &cursor, &key)?;
+        }
         for (frame, mesh, key, buffers) in historical {
             copy_history(mesh, &mut encoder, &buffers);
             frame.history.lock().unwrap().insert(key, buffers);
@@ -1155,42 +1157,60 @@ pub(crate) fn evaluate(
 
 /// Publish reduced bounds after the sample's material uploads. Rest/Generated
 /// bounds remain untouched; only the evaluated-bound fields change.
-pub(crate) struct BoundsPublication(Vec<(wgpu::ComputePipeline,wgpu::BindGroup,u32,u32)>);
+#[derive(Default)]
+pub(crate) struct BoundsPublication {
+    pipeline: Option<wgpu::ComputePipeline>,
+    jobs: Vec<(wgpu::BindGroup, u32, u32)>,
+}
 impl BoundsPublication {
     pub(crate) fn new(r:&Renderer,s:&InstalledScene,outputs:&[Option<EvaluatedGeometry>],materials:Option<&materials::FrameMaterials>)->Self {
         let mut jobs=Vec::new();
+        let mut destinations = std::collections::HashSet::new();
+        let mut sources = std::collections::HashMap::<_, Vec<u32>>::new();
         for (draw,output) in s.draws.iter().zip(outputs) {
             let Some(bounds)=output.as_ref().and_then(|o|o.gpu_bounds.as_ref()) else {continue};
-            let records=&materials.expect("computed geometry material rows").records;
-            let addresses:Vec<u32>=draw.instances.clone().map(|object|s.objects[object as usize].metadata[2]+6).collect();
-            let count=addresses.len() as u32;
-            if count==0 {continue;}
-            let width=count.div_ceil(64).min(r.device.limits().max_compute_workgroups_per_dimension);
-            let code=r#"
+            for object in draw.instances.clone() {
+                let address = s.objects[object as usize].metadata[2] + 6;
+                if destinations.insert(address) {
+                    sources.entry(bounds).or_default().push(address);
+                }
+            }
+        }
+        if sources.is_empty() { return Self::default(); }
+        let records=&materials.expect("computed geometry material rows").records;
+        let code=r#"
 @group(0) @binding(0) var<storage,read> bounds:array<u32>;
 @group(0) @binding(1) var<storage,read> addresses:array<u32>;
 @group(0) @binding(2) var<storage,read_write> materials:array<u32>;
 fn decode(v:u32)->u32 {return select(~v,v^0x80000000u,(v&0x80000000u)!=0u);}
-@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) gid:vec3<u32>) {
-    let index=gid.x+gid.y*DISPATCH_WIDTH;
+@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) gid:vec3<u32>, @builtin(num_workgroups) grid:vec3<u32>) {
+    let index=gid.x+gid.y*grid.x*64u;
     if(index>=arrayLength(&addresses)) {return;}
     let base=addresses[index];
     for(var c=0u;c<6u;c++) {materials[base+c]=select(decode(bounds[c]),0u,bounds[0]==0xffffffffu);}
     materials[base+6u]=select(bitcast<u32>(1.),0u,bounds[0]==0xffffffffu);
 }
-"#.replace("DISPATCH_WIDTH",&format!("{}u",width*64));
-            let pipeline=crate::compute::pipeline_layout(r,&code,"computed bound publication",&[Some(true),Some(true),Some(false)],"main");
+"#;
+        let pipeline=crate::compute::pipeline_layout(r,code,"computed bound publication",&[Some(true),Some(true),Some(false)],"main");
+        let layout = pipeline.get_bind_group_layout(0);
+        for (bounds, addresses) in sources {
+            let count = addresses.len() as u32;
+            let width=count.div_ceil(64).min(r.device.limits().max_compute_workgroups_per_dimension);
             let addresses=init(&r.device,"computed bound destinations",bytemuck::cast_slice(&addresses),wgpu::BufferUsages::STORAGE);
-            let bind=r.device.create_bind_group(&wgpu::BindGroupDescriptor {label:Some("computed bound publication"),layout:&pipeline.get_bind_group_layout(0),entries:&[
+            let bind=r.device.create_bind_group(&wgpu::BindGroupDescriptor {label:Some("computed bound publication"),layout:&layout,entries:&[
                 entry(0,bounds.as_entire_binding()),entry(1,addresses.as_entire_binding()),entry(2,records.as_entire_binding())]});
-            jobs.push((pipeline,bind,count,width));
+            jobs.push((bind,width,count.div_ceil(64).div_ceil(width)));
         }
-        Self(jobs)
+        Self { pipeline: Some(pipeline), jobs }
     }
     pub(crate) fn encode(&self,encoder:&mut wgpu::CommandEncoder) {
-        if self.0.is_empty() {return;}
+        let Some(pipeline) = &self.pipeline else { return; };
         let mut pass=encoder.begin_compute_pass(&Default::default());
-        for (pipeline,bind,count,width) in &self.0 {pass.set_pipeline(pipeline);pass.set_bind_group(0,bind,&[]);pass.dispatch_workgroups(*width,count.div_ceil(64).div_ceil(*width),1);}
+        pass.set_pipeline(pipeline);
+        for (bind,width,height) in &self.jobs {
+            pass.set_bind_group(0,bind,&[]);
+            pass.dispatch_workgroups(*width,*height,1);
+        }
     }
 }
 
@@ -1331,19 +1351,33 @@ mod tests {
             "fast_gi":null,"reflections":"environment"}));
         let installed = r.install(serde_json::from_value(value)?, Path::new("."))?;
         let compute = installed.compute.as_ref().unwrap();
-        let samples = [0.5_f32.into(), 0.75_f32.into()];
+        let samples = [0.5_f32.into(), 0.625_f32.into(), 0.75_f32.into()];
         let previous = [0_f32.into(), 0.25_f32.into()];
 
         let frames = resources(&r, &installed)?;
         let mut checkpoint = None;
-        assert!(prepare_exposure(&r, &installed, &frames, compute, &samples, &previous, samples[0].clone(), false, true, &mut checkpoint)?);
+        assert!(prepare_exposure(&r, &installed, &frames, compute, &samples, &previous, samples[0].clone(), false, true, &mut checkpoint, |_, _, _| Ok(()))?);
         let (optional, required) = (
             compute.cursor.lock().unwrap().test_exposure_bytes(),
             frames.iter().flatten().flat_map(|frame| {
                 frame.history.lock().unwrap().values().flatten().map(wgpu::Buffer::size).collect::<Vec<_>>()
             }).sum::<u64>(),
         );
-        compute.cursor.lock().unwrap().exposure = None;
+        {
+            let mut cursor = compute.cursor.lock().unwrap();
+            let mut encoder = r.device.create_command_encoder(&Default::default());
+            compute.select_exposure_sample(&mut encoder, &mut cursor, &samples[0], compute::ExposureRead::Frame)?;
+            cursor.release_exposure_inputs(&[compute.request_key(&samples[1])?]);
+            let controls = cursor.test_exposure_bytes();
+            assert!(controls < optional);
+            compute.select_exposure_sample(&mut encoder, &mut cursor, &samples[1], compute::ExposureRead::Frame)?;
+            cursor.release_exposure_inputs(&[]);
+            let retained = cursor.test_exposure_bytes();
+            assert!(retained > 0 && retained < controls);
+            compute.restore_exposure_canonical(&mut encoder, &mut cursor);
+            crate::command_finish::Segments::submit(&r.queue, encoder);
+            cursor.exposure = None;
+        }
         r.wait(None)?;
         drop(frames);
         assert!(optional > 0 && required > 0);
@@ -1351,7 +1385,7 @@ mod tests {
 
         let frames = resources(&r, &installed)?;
         let (status, budget) = gpu_memory::test_exposure_budget(capacity, || {
-            prepare_exposure(&r, &installed, &frames, compute, &samples, &previous, samples[0].clone(), false, true, &mut checkpoint)
+            prepare_exposure(&r, &installed, &frames, compute, &samples, &previous, samples[0].clone(), false, true, &mut checkpoint, |_, _, _| Ok(()))
         });
         eprintln!("capacity={capacity}, optional={optional}, required={required}, refused_optional={}, overcommitted_history={}",
             budget.refused_optional, budget.overcommitted_history);
@@ -1545,6 +1579,23 @@ void compute(ComputeContext c, Inputs i) {
     }
     #[test]
     #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
+    fn computed_meshes_keep_private_bounds() -> Result<()> {
+        let r = crate::test_renderer()?;
+        let mut value = scene(false);
+        v2::replace_integrator(&mut value, json!({"integrator":"raster"}));
+        let mut other = value["nodes"][0].clone();
+        other["name"] = json!("other");
+        value["nodes"].as_array_mut().unwrap().push(other);
+        let installed = r.install(serde_json::from_value(value)?, Path::new("."))?;
+        let rows: std::collections::HashSet<_> = installed.draws.iter()
+            .filter(|draw| draw.computed)
+            .map(|draw| installed.objects[draw.object as usize].metadata[2]).collect();
+        assert_eq!(rows.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
     fn computed_mesh_and_live_points_match_authored_raster_and_rays() -> Result<()> {
         let r = crate::test_renderer()?;
         let rays = r
@@ -1708,7 +1759,7 @@ void compute(ComputeContext ctx,Inputs inputs) {
                 let frames = resources(&r, &installed)?;
                 let before = compute.cursor.lock().unwrap().replay_ticks;
                 assert!(prepare_exposure(&r, &installed, &frames, compute, &samples(start),
-                    &samples(start - 4), ((start - 1) as f32 / 32.).into(), true, true, &mut checkpoint)?);
+                    &samples(start - 4), ((start - 1) as f32 / 32.).into(), true, true, &mut checkpoint, |_, _, _| Ok(()))?);
                 let mut cursor = compute.cursor.lock().unwrap();
                 cursor.exposure = None;
                 let ticks = cursor.replay_ticks - before;
@@ -1752,7 +1803,7 @@ void compute(ComputeContext ctx,Inputs inputs) {
         let mut checkpoint = None;
         let (prepared, allocations) = gpu_memory::test_buffer_allocations(|| {
             prepare_exposure(&r, &installed, &frames, compute, &samples(4), &samples(0),
-                (3.0_f32 / 32.).into(), true, false, &mut checkpoint)
+                (3.0_f32 / 32.).into(), true, false, &mut checkpoint, |_, _, _| Ok(()))
         });
         assert!(prepared?);
         assert!(!allocations.iter().any(|label| label == "resident simulation checkpoint"),
@@ -1772,14 +1823,14 @@ void compute(ComputeContext ctx,Inputs inputs) {
         {
             let _guard = compute::ExposureGuard::new(compute, &r.queue);
             assert!(prepare_exposure(&r, &installed, &frames, compute, &samples(95), &samples(91),
-                (94.0_f32 / 32.).into(), true, false, &mut checkpoint)?);
+                (94.0_f32 / 32.).into(), true, false, &mut checkpoint, |_, _, _| Ok(()))?);
         }
         let frames = resources(&r, &installed)?;
         let before = compute.cursor.lock().unwrap().replay_ticks;
         {
             let _guard = compute::ExposureGuard::new(compute, &r.queue);
             assert!(prepare_exposure(&r, &installed, &frames, compute, &samples(95), &samples(91),
-                (94.0_f32 / 32.).into(), true, false, &mut checkpoint)?);
+                (94.0_f32 / 32.).into(), true, false, &mut checkpoint, |_, _, _| Ok(()))?);
         }
         {
             let ticks = compute.cursor.lock().unwrap().replay_ticks - before;
@@ -1800,7 +1851,7 @@ void compute(ComputeContext ctx,Inputs inputs) {
         {
             let _guard = compute::ExposureGuard::new(compute, &r.queue);
             assert!(prepare_exposure(&r, &installed, &frames, compute, &samples(95), &samples(91),
-                (95.0_f32 / 32.).into(), true, true, &mut checkpoint)?);
+                (95.0_f32 / 32.).into(), true, true, &mut checkpoint, |_, _, _| Ok(()))?);
             let mut cursor = compute.cursor.lock().unwrap();
             for sample in samples(95) {
                 compute.consume_request(&mut cursor, sample)?;
@@ -1813,7 +1864,7 @@ void compute(ComputeContext ctx,Inputs inputs) {
         let (prepared, allocations) = gpu_memory::test_buffer_allocations(|| {
             let _guard = compute::ExposureGuard::new(compute, &r.queue);
             prepare_exposure(&r, &installed, &frames, compute, &samples(99), &samples(95),
-                (98.0_f32 / 32.).into(), true, false, &mut checkpoint)
+                (98.0_f32 / 32.).into(), true, false, &mut checkpoint, |_, _, _| Ok(()))
         });
         assert!(prepared?);
         assert!(!allocations.iter().any(|label| label == "resident simulation checkpoint"),
@@ -1827,7 +1878,7 @@ void compute(ComputeContext ctx,Inputs inputs) {
         {
             let _guard = compute::ExposureGuard::new(compute, &r.queue);
             assert!(prepare_exposure(&r, &installed, &frames, compute, &samples(99), &samples(95),
-                (98.0_f32 / 32.).into(), true, false, &mut checkpoint)?);
+                (98.0_f32 / 32.).into(), true, false, &mut checkpoint, |_, _, _| Ok(()))?);
         }
         {
             let ticks = compute.cursor.lock().unwrap().replay_ticks - before_retry;

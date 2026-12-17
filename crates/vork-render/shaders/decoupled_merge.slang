@@ -24,7 +24,7 @@ import decoupled_fragment_region;
 // The batch's samples first..first+count of samples, one key layer each; first is
 // a multiple of the batch size, a divisor of 32, so they share one mask word.
 // Metal numbers buffers in declaration order, matching the binding order.
-struct MergePass { uint first; uint count; uint samples; uint packet_pixels; uint first_row; };
+struct MergePass { uint first; uint count; uint samples; uint packet_pixels; uint first_row; uint end_row; };
 [[vk::binding(4,0)]] ConstantBuffer<MergePass> merge_pass;
 bool invalid_link(uint link,uint trips,uint capacity,uint site) {
     return loop_exhausted(link>capacity ? capacity : trips,capacity,site);
@@ -174,7 +174,8 @@ void merge(uint3 gid : SV_DispatchThreadID) {
     let list=decode_fragment_region(fragments);
     let capacity=list.capacity();
     if (any(gid.xy>=list.extent)) {return;}
-    gid.xy+=list.origin+uint2(0u,merge_pass.first_row);
+    gid.xy+=uint2(list.origin.x,max(list.origin.y,merge_pass.first_row));
+    if (gid.y>=list.origin.y+list.extent.y || (merge_pass.packet_pixels!=0u && gid.y>=merge_pass.end_row)) {return;}
     if (gid.x>=w || gid.y>=h) {return;}
     let layout=SlotLayout(w*h,merge_pass.samples,merge_pass.packet_pixels,merge_pass.first_row*w);
     let pixel=gid.y*w+gid.x;

@@ -427,6 +427,7 @@ struct Uniform {
     clay_surface: [f32; 4],
     /// Live per-sample bounding sphere (center.xyz, radius) enclosing active caustic casters.
     photon_aperture: [f32; 4],
+    preview_film: [f32; 4],
 }
 pub struct Renderer {
     recipe_capture: Option<Arc<disk_cache::setup_recipes::Recorder>>,
@@ -454,9 +455,9 @@ pub struct Renderer {
     pub(crate) dielectric_arena_cap: Option<u64>,
     #[cfg(test)]
     pub(crate) test_compute_fault_frames: Mutex<Vec<u32>>,
-    /// Synchronous qualification-only timestamps, never a renderer setting.
+    /// Grouped submission timestamps, never a renderer setting.
     #[cfg(test)]
-    pub(crate) test_gpu_segment_times: Option<Mutex<Vec<(usize,usize,f64,&'static str)>>>,
+    pub(crate) test_gpu_segment_times: Option<std::sync::Arc<command_finish::SubmissionProbe>>,
     /// Replaces the scene-sized ray-query candidate allowance (the shader keeps its floor).
     #[cfg(test)]
     pub(crate) test_candidate_allowance: Option<u32>,
@@ -3212,8 +3213,20 @@ impl Renderer {
         &self,
         scene: Scene,
         base: &Path,
-        options: InstallOptions,
+        mut options: InstallOptions,
     ) -> Result<InstalledScene> {
+        // Direct installs have no shot plan. Use the authored clip budget for
+        // small jobs so dropping the renderer does not wait for specializations
+        // that cannot pay back their compile cost. Keep retained banks adaptive.
+        let render = options.render.as_ref().unwrap_or(&scene.render);
+        if options.previous_resources.is_none()
+            && matches!(options.variants, pipelines::VariantCompile::Background)
+            && render.settings.integrator.is_path()
+            && shot::clip_frame_count(render).is_ok_and(|frames|
+                shot::small_path_clip(render.resolution, frames, render.settings.samples))
+        {
+            options.variants = pipelines::VariantCompile::Fallback;
+        }
         self.install_with_options_boxed(scene, base, options).map(|installed| *installed)
     }
 
@@ -3342,6 +3355,7 @@ impl Renderer {
         experimental_media: bool,
     ) -> Result<Box<InstalledScene>> {
         if !options.simulation_outputs_only { render_images::resolve_main_root(&mut scene); }
+        let compiler_scope = vork_slang::CompilerBatch::default().enter();
         timing.begin("first stage discovery and normalize bindings");
         scene.delivery=!experimental_media;
         take_playback::prepare_counts(&mut scene);
@@ -3447,6 +3461,7 @@ impl Renderer {
                 })
             });
             let installed = InstalledScene::new(
+                compiler_scope,
                 self,
                 scene,
                 base,

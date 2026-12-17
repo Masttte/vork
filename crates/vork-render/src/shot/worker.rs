@@ -890,21 +890,11 @@ impl Worker {
             };
             let plan = self.realtime.plan(&still_key, budget, target_samples, has_secondary, has_denoise, pending_before);
             shot.realtime_overrides = plan.overrides;
-            shot.dynamic_resize = true;
-            let override_resolution = plan.scale < 0.999;
+            shot.preview_scale = Some(plan.scale);
             let override_samples = plan.samples != target_samples
                 || plan.tier != crate::realtime::RealtimeTier::Final;
-            if override_resolution {
-                shot.resolution = Some(plan.resolution);
-                shot.settings.insert(
-                    "resolution".into(),
-                    serde_json::json!([plan.resolution[0], plan.resolution[1]]),
-                );
-            }
             if override_samples {
                 shot.settings.insert("samples".into(), plan.samples.into());
-            }
-            if override_resolution || override_samples {
                 call = shot.resolve_call()?;
             }
             Some((budget, still_key, plan, target_samples, override_samples, pending_before))
@@ -1067,7 +1057,7 @@ impl Worker {
             template.test_provisional_variants = None;
         }
         template.realtime_overrides = Default::default();
-        template.dynamic_resize = false;
+        template.preview_scale = None;
         template.reply_pixels = shot.reply_pixels.as_ref().map(|_| Default::default());
         template.reply_ids = shot.reply_ids.as_ref().map(|_| Default::default());
         // An outgoing installation competes as an ordinary evictable owner during
@@ -1128,6 +1118,7 @@ impl Worker {
                 still_key,
                 budget,
                 &effective_plan,
+                rendered._scene.as_ref().map(|world| world.render()),
                 frame_ms,
                 shaders_pending_after,
                 pending_before,
@@ -1467,7 +1458,7 @@ impl MotionEdit {
         for node in &mut nodes {
             if let Some(value) = translations.get(&node.node.name) { node.node.transform.translation = *value; }
         }
-        if !world.curve_sides.is_empty() && crate::curves::project(&world.scene, &nodes, &world.curve_projection,
+        if !world.curve_sides.is_empty() && crate::curves::installed_sides(&world.scene, &nodes, &world.curve_projection,
             &animation, &world.camera_views)? != world.curve_sides { return Ok(None); }
         let mut worlds: Vec<_> = nodes.iter().map(|n| n.world).collect();
         crate::values::sample_pose_inputs(&nodes, &world.assets, &animation, &world.targets, &world.initial_pose_time,
@@ -2048,16 +2039,16 @@ impl InstalledScene {
     /// for `proposed` nodes: projected curve and point tessellation, and the proof
     /// that camera rays start outside transmissive solids (its new value, if any).
     pub(crate) fn camera_view_proofs(&self, proposed: &[crate::install::EvalNode]) -> Result<std::result::Result<Option<bool>, &'static str>> {
-        if !self.curve_sides.is_empty() && crate::curves::project(&self.scene,proposed,&self.curve_projection,
+        if !self.curve_sides.is_empty() && crate::curves::installed_sides(&self.scene,proposed,&self.curve_projection,
             &self.animation,&self.camera_views)? != self.curve_sides {
             return Ok(Err("edited view requires different curve or point tessellation"));
         }
         if self.camera_solids.is_empty() { return Ok(Ok(None)); }
-        let resolutions: Vec<_> = std::iter::once(self.render.resolution)
+        let resolutions: Vec<_> = std::iter::once(self.render.camera_film())
             .chain(self.camera_views.values().flatten().copied())
             .chain(self.scene.images.values().filter_map(|i|i.render.as_ref()).map(|v|v.resolution)).collect();
         let balls = crate::camera_program::origin_balls(&self.camera_programs,proposed,
-            &self.edit_animated_inputs,&resolutions,self.film_radius,
+            &self.edit_animated_inputs,&resolutions,&self.render,self.film_radius,
             |id|crate::passes::path::position_at_rest(id,proposed,&self.animation,&self.targets))?;
         Ok(Ok(Some(crate::passes::path::camera_exterior(&self.camera_solids,balls.as_deref()))))
     }
@@ -2620,6 +2611,122 @@ mod tests {
         Ok(())
     }
 
+    fn photon_worker(dir: &tempfile::TempDir, reuse_first_map: bool) -> Result<(Worker, Arc<crate::Renderer>)> {
+        let mut worker = Worker::new();
+        worker.open(Source::Document { base: dir.path(), document: json!({
+            "version": 2, "render": {"resolution": [64, 48]},
+            "materials": {
+                "matte": {"inputs": {"base_color": [0.5,0.5,0.5], "specular_weight": 0.0}},
+                "glass": {"inputs": {"transmission_weight": 1.0, "specular_ior": 1.5, "specular_roughness": 0.01}}
+            },
+            "nodes": [
+                {"type":"camera","translation":[0,2.8,4.4],"rotation":[-0.2756374,0,0,0.9612617]},
+                {"type":"light","shape":"sun","energy":4,"angle":0.01,"rotation":[-0.9063078,0,0,0.4226183]},
+                {"type":"mesh","geometry":{"std":"box","size":[14,0.1,14]},"translation":[0,-0.05,0],"materials":["matte"]},
+                {"type":"mesh","geometry":{"std":"sphere","radius":0.5,"rings":20,"segments":36},"translation":[0,0.52,-0.4],"materials":["glass"]}
+            ]
+        }) })?;
+        let mut renderer = crate::test_renderer()?;
+        renderer.device_memory = 512 << 20;
+        renderer.test_path_launches = Some(std::sync::Mutex::new(crate::graph::TestPathLaunches {
+            max_rays: 8192, split_film: true, reuse_first_map, ..Default::default()
+        }));
+        let renderer = Arc::new(renderer);
+        worker.renderer = Some(renderer.clone());
+        Ok((worker, renderer))
+    }
+
+    #[test]
+    #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
+    fn retained_photon_resizes_retire_obsolete_backings() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (mut worker, renderer) = photon_worker(&dir, false)?;
+        let profile = vork_scene::Profile::parse("fixed",
+            br#"{"version":5,"base":"std/path","sampling":{"samples":18,"noise_target":null}}"#)?;
+        let mut previous = std::sync::Weak::new();
+        let layouts = (12..=20).map(|scale| (scale, 18))
+            .chain([(20, 8), (20, 18)])
+            .chain((12..20).rev().map(|scale| (scale, 18)));
+        for (index, (scale, budget)) in layouts.enumerate() {
+            let size = [4 * scale, 3 * scale];
+            let (report, _) = worker.render(Shot {
+                resolution: Some(size),
+                out: vec![dir.path().join("resize-%06d.exr").into()],
+                at: Some(vork_time::Clock::binary(0.0)),
+                outputs: vec![super::super::Output::Color, super::super::Output::DenoisingAlbedo],
+                profile: Some(profile.clone()),
+                settings: serde_json::from_value(json!({"samples": budget}))?,
+                sample_window: Some(super::super::SampleWindow { first: 0, end: budget, budget, denoise: Some(false) }),
+                ..Default::default()
+            })?;
+            if index != 0 { assert_eq!(report["install_reused"], true); }
+            assert!(previous.upgrade().is_none(), "previous slot storage still pinned");
+            let Kept::World(world, _) = &worker.open.as_ref().unwrap().installed.as_ref().unwrap().kept else {
+                panic!("expected retained path scene");
+            };
+            assert_eq!(world.render().resolution, size);
+            assert_eq!(world.render().settings.samples as usize, budget);
+            let bytes = world.transient_bytes().1;
+            assert!(bytes > 0);
+            // Compare with this slot's actual bindings. A background pipeline
+            // promotion can change the live allocation at the same resolution.
+            let live = world.transients.take_requested_backing_bytes();
+            eprintln!("{size:?} at {budget} samples: {bytes} retained, {live} requested");
+            assert_eq!(bytes, live, "{size:?} at {budget} samples");
+            previous = Arc::downgrade(&world.transients.retain());
+        }
+        let launches = renderer.test_path_launches.as_ref().unwrap().lock().unwrap();
+        assert!(!launches.emitted.is_empty());
+        assert!(launches.subsets.iter().any(|&(_, count, interval)| count < interval));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
+    fn cancelled_photon_reset_preserves_deferred_continuation() -> Result<()> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct Replacement(Arc<AtomicBool>);
+        impl super::super::StopSignal for Replacement {
+            fn requested(&self) -> bool { self.0.load(Ordering::Acquire) }
+            fn superseding(&self) -> bool { true }
+        }
+
+        let dir = tempfile::tempdir()?;
+        let (mut worker, renderer) = photon_worker(&dir, true)?;
+        let launches = renderer.test_path_launches.as_ref().unwrap();
+        let profile = vork_scene::Profile::parse("fixed",
+            br#"{"version":5,"base":"std/path","sampling":{"samples":18,"noise_target":null}}"#)?;
+        let shot = |name: &str, first, end| Shot {
+            out: vec![dir.path().join(format!("{name}-%06d.exr")).into()],
+            at: Some(vork_time::Clock::binary(0.0)),
+            outputs: vec![super::super::Output::Color, super::super::Output::DenoisingAlbedo],
+            profile: Some(profile.clone()),
+            sample_window: Some(super::super::SampleWindow { first, end, budget: 18, denoise: Some(false) }),
+            ..Default::default()
+        };
+        worker.render(shot("full", 0, 4))?;
+        assert_eq!(std::mem::take(&mut launches.lock().unwrap().subsets), [(0,2,4), (2,2,4)]);
+        worker.render(shot("prefix", 0, 2))?;
+        assert!(!launches.lock().unwrap().reuse_first_map);
+        let stop = Arc::new(AtomicBool::new(false));
+        launches.lock().unwrap().stop_after_reset = Some(stop.clone());
+        let (report, _) = worker.render(Shot {
+            stop: Some(Arc::new(Replacement(stop.clone()))),
+            ..shot("replacement", 0, 4)
+        })?;
+        assert!(stop.load(Ordering::Acquire));
+        assert_eq!(report["interrupted"], true);
+        worker.render(shot("resumed", 2, 4))?;
+        let observed = launches.lock().unwrap();
+        assert_eq!(observed.subsets, [(0,2,4), (2,2,4)]);
+        assert_eq!(observed.emitted.len(), 3);
+        let full = linear_pixels(&dir.path().join("full-000000.exr"))?;
+        let resumed = linear_pixels(&dir.path().join("resumed-000000.exr"))?;
+        assert!(full.iter().any(|p| p[0] > 0.5));
+        assert!(full.iter().map(|p| p.map(f32::to_bits)).eq(resumed.iter().map(|p| p.map(f32::to_bits))));
+        Ok(())
+    }
+
     #[test]
     #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
     fn mid_frame_supersedes_aborts_static_raster_and_recovers() -> Result<()> {
@@ -2813,6 +2920,137 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires Vulkan and pinned Slang"]
+    fn frame_budget_delivers_narrow_frames_and_preserves_custom_lens_aspect() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        for (target, expected, custom) in [
+            ([16, 16], [16, 16], false),
+            ([16, 64], [16, 32], false),
+            ([64, 16], [32, 16], false),
+            ([20, 80], [16, 40], false),
+            ([80, 20], [40, 16], false),
+            ([16, 64], [16, 32], true),
+            ([20, 80], [16, 40], true),
+        ] {
+            let mut worker = Worker::new();
+            let mut document = json!({
+                "version": 2, "render": {"resolution":target, "duration":1},
+                "nodes":[{"type":"camera","name":"main"}]
+            });
+            if custom {
+                document["render"]["camera"] = json!("main");
+                document["nodes"] = json!([{"type":"camera","name":"other"},
+                    {"type":"node","name":"rig","children":[{"type":"camera","name":"main","material":"lens"}]}]);
+                document["materials"] = json!({"lens":{"program":"portrait"}});
+                document["programs"] = json!({"portrait":{"source":r#"
+                    struct Inputs {};
+                    CameraRay camera(CameraContext ctx, Inputs i) {
+                        CameraRay ray;
+                        ray.origin = ctx.origin;
+                        ray.direction = ctx.forward;
+                        ray.t_min = 0.1;
+                        ray.t_max = 1000.;
+                        return ray;
+                    }
+                    CameraCalibration camera_calibration(float aspect, float focus, float time, Inputs i) {
+                        CameraCalibration c;
+                        c.screen = float4(aspect == 0.25 ? 1. : -1., 1., 0., 0.);
+                        c.clip = float4(0.1, 1000., 0., 1.);
+                        return c;
+                    }
+                "#}});
+            }
+            worker.open(Source::Document { base: dir.path(), document })?;
+            let mut cached = None;
+            for (t, size) in [(0.,target), (0.1,target), (0.2,expected), (0.25,expected), (0.25,target)] {
+                let pixels = Arc::new(std::sync::OnceLock::new());
+                let (report, _) = worker.render(Shot {
+                    outputs: vec![super::super::Output::Color],
+                    reply_pixels: Some(pixels.clone()),
+                    no_write: true,
+                    at: Some(vork_time::Clock::binary(t)),
+                    profile: Some(vork_scene::Profile::load("std/final")?),
+                    frame_budget: Some(crate::realtime::FrameBudget { target_ms: 0.001, min_scale: Some(0.5) }),
+                    ..Default::default()
+                })?;
+                assert_eq!(report["frame_budget"]["resolution"], json!(size));
+                assert_eq!(pixels.get().unwrap().len(), size[0] * size[1] * 4);
+                assert_eq!(report["frame_budget"]["scale"], if size == target { 1.0 } else { 0.5 });
+                if size == expected && size != target {
+                    assert_eq!(report["install_reused"], true);
+                    let installed = worker.open.as_ref().unwrap().installed.as_ref().unwrap();
+                    let scene = &installed.world_look.as_ref().unwrap().scene;
+                    if let Some(previous) = &cached {
+                        assert!(Arc::ptr_eq(previous, scene));
+                    }
+                    cached = Some(scene.clone());
+                }
+            }
+            // The locked rung must be applied to the edited film.
+            if custom { continue; }
+            for size in [[16,48], [32,96]] {
+                let (report, _) = worker.render(Shot {
+                    edit: Some(|scene| { scene.render_mut().resolution = [32,96]; Ok(()) }),
+                    outputs: vec![super::super::Output::Color],
+                    reply_pixels: Some(Default::default()),
+                    no_write: true,
+                    at: Some(vork_time::Clock::binary(0.3)),
+                    profile: Some(vork_scene::Profile::load("std/final")?),
+                    frame_budget: Some(crate::realtime::FrameBudget { target_ms: 0.001, min_scale: Some(0.5) }),
+                    ..Default::default()
+                })?;
+                assert_eq!(report["frame_budget"]["target_resolution"], json!([32,96]));
+                assert_eq!(report["frame_budget"]["resolution"], json!(size));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
+    fn frame_budget_path_camera_samples_the_whole_requested_film() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut worker = Worker::new();
+        worker.open(Source::Document { base: dir.path(), document: json!({
+            "version":2, "render":{"resolution":[16,64],"duration":1,"background":[1,1,1]},
+            "nodes":[{"type":"camera","name":"main","material":"lens"}],
+            "materials":{"lens":{"program":"split"}},
+            "programs":{"split":{"source":r#"
+                struct Inputs {};
+                CameraRay camera(CameraContext ctx, Inputs i) {
+                    CameraRay ray;
+                    ray.origin = ctx.origin;
+                    ray.direction = ctx.forward;
+                    ray.t_min = 0.1;
+                    ray.t_max = 1000.;
+                    ray.weight = all(ctx.film_size == float2(16.,64.)) && ctx.uv.y > 0.5
+                        ? float3(1.) : float3(0.);
+                    return ray;
+                }
+            "#}}
+        }) })?;
+        for t in [0., 0.1, 0.2] {
+            let pixels = Arc::new(std::sync::OnceLock::new());
+            let (report, _) = worker.render(Shot {
+                outputs: vec![super::super::Output::Color],
+                reply_pixels: Some(pixels.clone()),
+                no_write: true,
+                at: Some(vork_time::Clock::binary(t)),
+                profile: Some(vork_scene::Profile::load("std/path")?),
+                frame_budget: Some(crate::realtime::FrameBudget { target_ms: 0.001, min_scale: Some(0.5) }),
+                ..Default::default()
+            })?;
+            if t == 0.2 {
+                assert_eq!(report["frame_budget"]["resolution"], json!([16,32]));
+                let bytes = pixels.get().unwrap();
+                // Rows 8 and 24 straddle the midpoint even with pixel filtering.
+                assert!(bytes[4*(8*16+8)] < 16 && bytes[4*(24*16+8)] > 128);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
     fn frame_budget_adapts_while_moving_and_refines_to_unbudgeted_quality() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -2983,6 +3221,7 @@ mod tests {
 
         // Phase 2: generous budget -> stays at 1.0x and enables samples_fast (2 samples while moving),
         // still preserving target_samples == 8 and refining to 8 when stationary.
+        // A pose already refined above is stationary in the retained per-view history.
         let generous = crate::realtime::FrameBudget { target_ms: 60_000.0, min_scale: Some(0.25) };
         let (g0, _) = render_budgeted(&mut worker, -0.25, generous)?;
         assert_eq!(g0["install_reused"], true);
@@ -2993,7 +3232,7 @@ mod tests {
         assert_eq!(g0["frame_budget"]["target_samples"], 8);
         assert_eq!(g0["frame_budget"]["refined"], false);
 
-        let (g1, _) = render_budgeted(&mut worker, 0.25, generous)?;
+        let (g1, _) = render_budgeted(&mut worker, 0.5, generous)?;
         assert_eq!(g1["install_reused"], true);
         assert_eq!(g1["render_settings"]["samples"], 2, "fast full-res moving frame should execute 2 planned samples");
         assert_eq!(g1["frame_budget"]["tier"], "final");
@@ -3002,7 +3241,7 @@ mod tests {
         assert_eq!(g1["frame_budget"]["target_samples"], 8);
         assert_eq!(g1["frame_budget"]["refined"], false);
 
-        let (g_still, g_bytes) = render_budgeted(&mut worker, 0.25, generous)?;
+        let (g_still, g_bytes) = render_budgeted(&mut worker, 0.5, generous)?;
         assert_eq!(g_still["install_reused"], true);
         assert_eq!(g_still["render_settings"]["samples"], 8);
         assert_eq!(g_still["frame_budget"]["tier"], "final");
@@ -3010,7 +3249,13 @@ mod tests {
         assert_eq!(g_still["frame_budget"]["samples"], 8);
         assert_eq!(g_still["frame_budget"]["target_samples"], 8);
         assert_eq!(g_still["frame_budget"]["refined"], true);
-        assert_eq!(g_bytes, ref_bytes, "refined final still after 2-sample move must match unbudgeted reference");
+        let full = Arc::new(std::sync::OnceLock::new());
+        worker.render(Shot {
+            outputs: vec![super::super::Output::Color], reply_pixels: Some(full.clone()),
+            no_write: true, view: Some(pose(0.5)?), profile: Some(direct_profile),
+            ..Default::default()
+        })?;
+        assert_eq!(&g_bytes, full.get().unwrap(), "refined final still after 2-sample move must match unbudgeted reference");
         Ok(())
     }
 
@@ -5783,46 +6028,59 @@ mod tests {
                 {"type": "mesh", "geometry": {"std": "sphere", "radius": 1}}
             ]
         }) })?;
-        let final_profile = vork_scene::Profile::load("std/final")?;
+        let mut shot = audit_view_shot(dir.path())?;
+        let camera = || -> Result<serde_json::Value> {
+            let meta: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.path().join("look.png.meta.json"))?)?;
+            Ok(meta["frames"][0]["camera"].clone())
+        };
+        worker.render(shot.clone())?;
+        assert_eq!(camera()?, "cam");
 
-        // Frame 0: scene camera (view: None).
-        let (r0, _) = worker.render(Shot {
-            outputs: vec![super::super::Output::Color],
-            reply_pixels: Some(Arc::new(std::sync::OnceLock::new())),
-            no_write: true,
-            profile: Some(final_profile.clone()),
-            ..Default::default()
-        })?;
-        assert_eq!(r0["frames"][0]["camera"], "cam");
-
-        // Frame 1: first switch to free view (view: Some) must reuse the installation!
-        let view1: super::super::View = serde_json::from_value(json!({
+        shot.view = Some(serde_json::from_value(json!({
             "translation": [1.0, 0.5, 3.8],
             "rotation": {"euler": [-0.1, 0.25, 0.0]}
-        }))?;
-        let (r1, _) = worker.render(Shot {
-            outputs: vec![super::super::Output::Color],
-            reply_pixels: Some(Arc::new(std::sync::OnceLock::new())),
-            no_write: true,
-            profile: Some(final_profile.clone()),
-            view: Some(view1),
-            ..Default::default()
-        })?;
-        assert_eq!(r1["install_reused"], true, "first orbit from scene camera must reuse install: {r1}");
-        assert_eq!(r1["frames"][0]["camera"], "~view");
+        }))?);
+        let (orbit, _) = worker.render(shot.clone())?;
+        assert_eq!(orbit["install_reused"], true, "first orbit from scene camera must reuse install: {orbit}");
+        assert_eq!(camera()?, "~view");
 
-        // Frame 2: switching back to scene camera (view: None) must also reuse the installation!
-        let (r2, _) = worker.render(Shot {
-            outputs: vec![super::super::Output::Color],
-            reply_pixels: Some(Arc::new(std::sync::OnceLock::new())),
-            no_write: true,
-            profile: Some(final_profile),
-            view: None,
-            ..Default::default()
-        })?;
-        assert_eq!(r2["install_reused"], true, "returning to scene camera must reuse install: {r2}");
-        assert_eq!(r2["frames"][0]["camera"], "cam");
+        shot.view = None;
+        let (restored, _) = worker.render(shot)?;
+        assert_eq!(restored["install_reused"], true, "returning to scene camera must reuse install: {restored}");
+        assert_eq!(camera()?, "cam");
         worker.close();
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
+    fn moving_view_reuses_capped_raster_point_mesh() -> Result<()> {
+        crate::test_renderer()?;
+        let dir = tempfile::tempdir()?;
+        let mut worker = Worker::new();
+        let positions = vec![[0., 0., 0.]; 1024];
+        worker.open(Source::Document { base: dir.path(), document: json!({
+            "version": 2, "render": {"resolution": [128, 128]},
+            "buffers": {"p": {"type":"vec3","data":positions},
+                        "w": {"type":"f32","data":vec![2.; 1024]}},
+            "geometry": {"cloud": {"topology":"points","widths":"w","attributes":{"POSITION":"p"}}},
+            "nodes": [{"type":"camera","name":"cam","translation":[0,0,4]},
+                      {"type":"mesh","geometry":"cloud"}]
+        }) })?;
+        let profile = vork_scene::Profile::load("std/final")?;
+        for (i, x) in [0., 0.01].into_iter().enumerate() {
+            let (report, _) = worker.render(Shot {
+                outputs: vec![super::super::Output::Color],
+                reply_pixels: Some(Arc::new(std::sync::OnceLock::new())),
+                no_write: true,
+                profile: Some(profile.clone()),
+                view: Some(serde_json::from_value(json!({
+                    "translation":[x,0.,4.], "rotation":[0.,0.,0.,1.]
+                }))?),
+                ..Default::default()
+            })?;
+            if i == 1 { assert_eq!(report["install_reused"], true, "{report}"); }
+        }
         Ok(())
     }
 

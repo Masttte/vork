@@ -23,7 +23,6 @@ pub(crate) struct Geometry {
     pub blas: Option<wgpu::Blas>,
     pub primitive: Primitive,
     pub stride: u32,
-    pub capture_count: u32,
     pub attribute_offsets: wgpu::Buffer,
 }
 
@@ -32,7 +31,6 @@ pub(crate) fn upload_chunk(
     primitive: Primitive,
     first: u32,
     count: u32,
-    total: u32,
     stride: u32,
     offsets: &wgpu::Buffer,
     points: &[f32],
@@ -72,7 +70,6 @@ pub(crate) fn upload_chunk(
             blas,
             primitive,
             stride,
-            capture_count: total,
             attribute_offsets: offsets.clone(),
         })),
         pulled_points: false,
@@ -241,7 +238,7 @@ pub(crate) fn upload_points(
             }
         }
         upload_chunk(
-            import, primitive, first, count, total, stride, &offsets, &points, &aabbs, lo, hi,
+            import, primitive, first, count, stride, &offsets, &points, &aabbs, lo, hi,
         )?;
         let draw = import.draws.last_mut().unwrap();
         if retain_displacement_source {

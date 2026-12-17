@@ -4,6 +4,8 @@ import loop_bound;
 // threshold-subtracted and scaled by a common positive magnitude by the caller.
 import vork_constants;
 
+#include "implicit_unroll.slang"
+
 struct ImplicitCell {
     float values[8];
 };
@@ -37,7 +39,7 @@ float3 implicit_gradient(ImplicitCell cell, float3 p) {
 // Expand its eight basis products; the ray need not be axis aligned.
 float4 implicit_polynomial(ImplicitCell cell,float3 origin,float3 direction) {
     float4 c=0.;
-    [unroll] for(uint i=0u;i<8u;i++) {
+    IMPLICIT_UNROLL for(uint i=0u;i<8u;i++) {
         float3 a,b;
         [unroll] for(uint axis=0u;axis<3u;axis++) {
             bool high=(i&(1u<<axis))!=0u;

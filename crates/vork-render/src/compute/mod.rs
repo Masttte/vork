@@ -1465,6 +1465,15 @@ pub(crate) struct Cursor {
     pub(crate) publications: std::collections::BTreeMap<String, u64>,
 }
 impl Cursor {
+    /// Once the last selection is encoded, queued copies own their sources.
+    /// Keep the canonical snapshot for restoration and early-exit repair.
+    pub(crate) fn release_exposure_inputs(&mut self, pending: &[ComputeTimeKey]) {
+        if let Some(exposure) = &mut self.exposure {
+            exposure.previous_placement.retain(|key, _| pending.contains(key));
+            exposure.snapshots.retain(|key, _| *key == exposure.canonical || pending.contains(key));
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn test_exposure_bytes(&self) -> u64 {
         let exposure = self.exposure.as_ref().unwrap();
@@ -2447,7 +2456,7 @@ impl Compute {
     #[cfg(test)]
     pub(crate) fn test_install(r:&Renderer,source:&v2::Scene,base:&std::path::Path,attributes:Option<&ProgramBuffers>,sources:&[Option<&v2::Node>],roots:&[install::MeshRoot],draws:&[install::Draw],rate:vork_time::Time,duration:impl Into<vork_time::Clock>)->Result<Option<Self>> {
         let prepared=prepare(r,source,base,attributes,sources)?;
-        Self::install(r,source,base,attributes,&prepared,None,sources,roots,draws,rate,duration,None,None,None,&[],&Default::default())
+        Self::install(r,source,base,attributes,&prepared,None,sources,roots,draws,rate,duration,None,None,None,&[],Default::default(),&Default::default())
     }
     pub(crate) fn install(
         r: &Renderer,
@@ -2465,6 +2474,7 @@ impl Compute {
         takes: Option<crate::take_playback::Takes>,
         mut sample: Option<&mut InputSampler<'_>>,
         material_buffers: &[(String, u32)],
+        mut frame_readers: BTreeSet<String>,
         opened: &crate::footage::Opened,
     ) -> Result<Option<Self>> {
         if !source.programs.values().any(|p| p.is_compute()) && !draws.iter().any(|draw|draw.computed) && takes.is_none() {
@@ -2572,13 +2582,8 @@ impl Compute {
             wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
         );
         let mut placement_sources = BTreeSet::new();
-        // Named frame consumers bind instance columns, dense grids, and
-        // implicit status. Object-local gathers add their own mesh outputs.
-        let mut frame_readers: BTreeSet<_> = source.buffers.iter().filter(|(_, buffer)| buffer.dims.is_some())
-            .map(|(name, _)| name.clone()).collect();
-        frame_readers.extend(source.geometry.values().filter(|g| matches!(g.topology, v2::Topology::Implicit))
-            .filter_map(|g| g.status.as_ref().map(|status| status.buffer.clone())));
-        // Reuse the installed draw sources; no second scene-tree walk or capacity registry.
+        // Add instance columns to the installed field readers. Object-local
+        // gathers and direct material bindings add their own ranges below.
         for node in sources.iter().flatten() {
             if let v2::NodeKind::Mesh { instances: Some(inst), .. } = &node.kind {
                 for key in ["TRANSLATION", "ROTATION", "SCALE", "velocity"] {

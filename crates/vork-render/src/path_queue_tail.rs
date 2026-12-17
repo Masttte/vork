@@ -265,6 +265,7 @@ const STAGE_MARKERS: &[(&str, u32)] = &[
     ("WALK_EXIT_AUTHORED", 59),
     ("REFILL_CAMERA", 61),
     ("RESET_ROUND", 62),
+    ("FINALIZE_PHOTONS", 63),
 ];
 
 const DISPATCH_DIMENSIONS: &[&str] = &["X", "Y", "Z"];
@@ -392,6 +393,7 @@ fn constants(mut emit: impl FnMut(&str, u32)) {
         ("CATCHER_DISPATCH", CATCHER_DISPATCH),
         ("STREAM_CURSOR", 0),
         ("STREAM_LIMIT", 1),
+        ("FILM_WINDOW", 2),
         ("STREAM_REFILL_DISPATCH", 4),
         ("BUILTIN_SURFACE_WIDTH", BUILTIN_SURFACE_WIDTH),
         ("FLAT_LAMP_CAPACITY", FLAT_LAMP_CAPACITY),
@@ -607,6 +609,7 @@ const UNIFORM: &[(&str, &str, &str)] = &[
         "Path pass flags, lighting_base, variance_base|(denoise_guides_base<<16), extra_guides_base|(catcher_stride<<16).",
     ),
     ("authored_flight", "uint4", ""),
+    ("receiver", "uint4", "Lamp RGB rows, World tap bound and reserved medium terms."),
     (
         "vm_materials",
         "uint4",
@@ -670,7 +673,6 @@ const UNIFORM_FLAGS: &[(&str, u32, bool)] = &[
     ("CAMERA_PLANES", 8, true),
     ("PHYSICAL_HAIR", 16, true),
     ("OPEN_LIGHTING", 17, true),
-    ("LIT_TERMS", 18, true),
     ("PANE_RECORDS", 19, false),
     ("WALK_RECORDS", 20, false),
     ("SAMPLED_SOURCES", 21, false),
@@ -689,7 +691,6 @@ const UNIFORM_FLAGS: &[(&str, u32, bool)] = &[
     ("CATCHER_FILM", 6, false),
     ("PROCEDURAL_HITS", 7, false),
     ("OUTPUT_MOTION", 8, false),
-    ("OUTPUT_INLINE_CONTROLS", 9, false),
     ("CAMERA_ENVIRONMENT_SLOT", 13, true),
     ("ADAPTIVE", 0, false),
     ("RANDOM_WALK", 1, false),
